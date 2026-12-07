@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="620" viewBox="0 0 1120 620"
+     role="img" aria-labelledby="title description">
+  <title id="title">OpenSTS Architecture</title>
+  <desc id="description">The ready Environment Pipeline feeds the ready Search Pipeline, which feeds Benchmark and Telemetry. The environment and search pipelines support reinforcement learning integrations that are in development.</desc>
+  <defs>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #0F172A; }
+      .diagram-title { font-size: 31px; font-weight: 700; letter-spacing: -0.55px; }
+      .card-title { font-size: 19px; font-weight: 700; letter-spacing: -0.3px; }
+      .label { font-size: 16px; font-weight: 700; }
+      .detail { font-size: 15px; fill: #334155; }
+      .badge { font-size: 11px; font-weight: 700; letter-spacing: 0.7px; }
+      .divider { stroke: #E2E8F0; }
+    </style>
+  </defs>
+
+  <rect x="0" y="0" width="1120" height="620" fill="#FFFFFF"/>
+  <rect x="1" y="1" width="1118" height="618" rx="20" fill="none" stroke="#E2E8F0" stroke-width="2"/>
+  <text x="40" y="65" class="diagram-title">OpenSTS Architecture</text>
+
+  <g id="connections" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+    <path d="M 370 268 H 385 M 729 268 H 744" fill="none" stroke="#64748B"/>
+    <path d="M 382 263 L 391 268 L 382 273 Z M 741 263 L 750 268 L 741 273 Z" fill="#64748B"/>
+    <path d="M 201 435 V 451 H 560 M 560 435 V 466" fill="none" stroke="#D97706" stroke-dasharray="4 4"/>
+    <path d="M 555 462 L 560 471 L 565 462 Z" fill="#D97706"/>
+  </g>
+
+  <g id="environment">
+    <rect x="40" y="102" width="322" height="327" rx="14" fill="#F8FCFF" stroke="#0284C7" stroke-width="2"/>
+    <text x="63" y="138" class="card-title">Environment Pipeline</text>
+    <rect x="289" y="119" width="50" height="25" rx="12.5" fill="#E0F2FE"/>
+    <text x="314" y="135.5" class="badge" text-anchor="middle" style="fill:#075985">READY</text>
+    <path d="M 63 155 H 339 M 63 237 H 339 M 63 315 H 339" class="divider"/>
+
+    <text x="63" y="181" class="label">Native C++17 Core</text>
+    <text x="63" y="204" class="detail">5.08M steps/s at 32 environments</text>
+    <text x="63" y="224" class="detail">216-byte POD memcpy snapshots</text>
+
+    <text x="63" y="262" class="label">PipelinedVecEnv</text>
+    <text x="63" y="282" class="detail">Concurrent subprocess I/O via selectors</text>
+    <text x="63" y="302" class="detail">4.04× throughput at four local hosts</text>
+
+    <text x="63" y="336" class="label">Pluggable External Adapters</text>
+    <text x="63" y="356" class="detail">Local C# host via STS2_GAME_DIR</text>
+    <text x="63" y="374" class="detail">Native C ABI and Rust/C++ host adapter</text>
+    <text x="63" y="392" class="detail">Little-endian binary observations</text>
+    <text x="63" y="410" class="detail">ReplayEquivalenceHarness</text>
+  </g>
+
+  <g id="search">
+    <rect x="399" y="102" width="322" height="327" rx="14" fill="#F5FCFB" stroke="#0D9488" stroke-width="2"/>
+    <text x="422" y="138" class="card-title">Search Pipeline</text>
+    <rect x="648" y="119" width="50" height="25" rx="12.5" fill="#CCFBF1"/>
+    <text x="673" y="135.5" class="badge" text-anchor="middle" style="fill:#115E59">READY</text>
+    <path d="M 422 155 H 698 M 422 237 H 698" class="divider"/>
+
+    <text x="422" y="181" class="label">WarmSearchPool</text>
+    <text x="422" y="204" class="detail">Persistent, ready-to-use workers</text>
+    <text x="422" y="224" class="detail">Reuse the cursor for a matching prefix</text>
+
+    <text x="422" y="262" class="label">AnytimeFrontier &amp; Value-Guided</text>
+    <text x="422" y="281" class="label">Rollout</text>
+    <text x="422" y="305" class="detail">Transposition-table deduplication</text>
+    <text x="422" y="327" class="detail">Batched leaf evaluation</text>
+    <text x="422" y="349" class="detail">Sparse snapshot capture and replay</text>
+  </g>
+
+  <g id="benchmark">
+    <rect x="758" y="102" width="322" height="327" rx="14" fill="#FAFAFF" stroke="#4F46E5" stroke-width="2"/>
+    <text x="781" y="138" class="card-title">Benchmark &amp; Telemetry</text>
+    <rect x="1007" y="119" width="50" height="25" rx="12.5" fill="#E0E7FF"/>
+    <text x="1032" y="135.5" class="badge" text-anchor="middle" style="fill:#3730A3">READY</text>
+    <path d="M 781 155 H 1057 M 781 253 H 1057 M 781 351 H 1057" class="divider"/>
+
+    <text x="781" y="181" class="label">3-Tier Stratified Suites</text>
+    <text x="781" y="203" class="detail">Tier 1 Combat</text>
+    <text x="781" y="222" class="detail">Tier 2 Act 1</text>
+    <text x="781" y="241" class="detail">Tier 3 Full Run</text>
+
+    <text x="781" y="278" class="label">Paired Statistics</text>
+    <text x="781" y="300" class="detail">256 / 512 fixed scenario seeds</text>
+    <text x="781" y="319" class="detail">Exact McNemar test</text>
+    <text x="781" y="338" class="detail">Stratified bootstrap 95% CI</text>
+
+    <text x="781" y="377" class="label">Append-Only JSONL Telemetry</text>
+    <text x="781" y="400" class="detail">One JSON event per line</text>
+  </g>
+
+  <g id="reinforcement-learning">
+    <rect x="40" y="477" width="1040" height="104" rx="14" fill="#FFFBEB" stroke="#D97706"
+          stroke-width="2" stroke-dasharray="7 5"/>
+    <text x="63" y="514" class="card-title">RL Algorithm Integrations</text>
+    <rect x="909" y="493" width="148" height="27" rx="13.5" fill="#FDE68A"/>
+    <text x="983" y="510.5" class="badge" text-anchor="middle" style="fill:#78350F">IN DEVELOPMENT</text>
+    <path d="M 63 530 H 1057 M 283 540 V 565 M 475 540 V 565 M 709 540 V 565" fill="none" stroke="#F4D8A7"/>
+    <text x="63" y="550" class="label">Masked PPO</text>
+    <text x="63" y="568" class="label">(Muon + EMA)</text>
+    <text x="307" y="557" class="label">V-trace / IMPALA</text>
+    <text x="499" y="550" class="label">Decoupled</text>
+    <text x="499" y="568" class="label">Teacher Replay</text>
+    <text x="733" y="550" class="label">Multi-Node Training Harness</text>
+    <text x="733" y="568" class="label">&amp; Public Leaderboard</text>
+  </g>
+</svg>

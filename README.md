@@ -1,59 +1,111 @@
+<p align="center"><img src="assets/opensts-logo.png" alt="OpenSTS" width="420" /></p>
+
+<p align="center"><strong>English</strong> | <a href="README_zh.md">简体中文</a></p>
+
 # OpenSTS
 
-OpenSTS is an MIT-licensed Python platform for reinforcement learning and search in deckbuilding roguelikes. It ships an original playable sandbox, masked policy training, test-time search, and reproducible benchmarks. Slay the Spire 2 (STS2) is the first external integration target. The STS2 adapter connects to a separately supplied local C# host. The same protocol can support STS1 and native Rust or C++ simulators.
+OpenSTS is an MIT-licensed Python platform for simulation, search, and reproducible evaluation in deckbuilding roguelikes. The open-source preview includes an original CPU sandbox, accelerated environment and search pipelines, and stratified benchmarks with paired statistics.
 
-## Install
+## Component Status
 
-Use Python 3.11 or newer.
+| Component | Status | Scope |
+| --- | --- | --- |
+| Environment Pipeline | **Ready** | Python sandbox, native C++17 vector environment, and adapters for compatible local subprocess hosts |
+| Search Pipeline | **Ready** | Reusable search workers, bounded frontier search, and value-guided rollouts |
+| Stratified Benchmarks & Paired Stats | **Ready** | Three sandbox suites, paired policy comparisons, and append-only JSONL telemetry |
+| RL Algorithm Integrations & Training Pipelines | **In Development** | Masked PPO with Muon and exponential moving average (EMA) weights, V-trace / IMPALA, Decoupled Teacher Replay, multi-node training, public RL baselines, and a leaderboard |
+
+## Architecture
+
+![OpenSTS Architecture](assets/architecture.svg)
+
+| Module | Responsibility |
+| --- | --- |
+| `opensts.env` | Observations, legal-action masks, vector buffers, host protocol, and replay equivalence checks |
+| `opensts.algos.search`, `opensts.algos.search_pool` | Budgeted search, batched policy evaluation, and reusable backend state |
+| `opensts.bench`, `opensts.viz` | Benchmark suites, paired statistics, and telemetry stored as one JSON event per line |
+| `opensts.models`, learner modules in `opensts.algos` | Policy and value models and experimental learner code |
+
+See the [architecture guide](docs/architecture.md) for the host protocol and observation format.
+
+## Installation
+
+Use Python 3.11 or newer. From the repository root, run:
 
 ```sh
-python -m pip install -e '.[dev]'
-pytest -q
+pip install -e ".[dev]"
 ```
 
-The sandbox runs on CPU and needs no commercial game installation. See [NOTICE.md](NOTICE.md) for game ownership, attribution, and the scope of bundled content.
+The Python sandbox runs on CPU. To use the optional native sandbox on macOS or Linux, install a C++17 compiler (`clang++` or `g++`). OpenSTS compiles the core on first use. The full profiling command and the Python example below use this core.
+
+For the optional local STS2 adapter (`STS2CSharpBackend`), set `STS2_GAME_DIR` to your local game installation and `OPENSTS_STS2_HOST` to a separately supplied compatible C# host. The sandbox quickstart runs independently of that adapter.
 
 ## Quickstart
 
 ```sh
-opensts profile --backend sandbox --steps 2000
-opensts train --algo ppo --tier tier1 --optimizer muon --steps 2048 --out runs/ppo
-opensts train --algo vtrace --tier tier1 --optimizer adamw --steps 2048 --out runs/vtrace
-opensts eval --checkpoint runs/ppo/latest.pt --tier tier1 --seeds 32 --mode greedy --weights ema
-opensts bench --tier tier2 --seeds 32 --policy heuristic
-opensts compare --a runs/ppo/latest.pt --b random --tier tier1 --seeds 32
-opensts inspect --run-dir runs/ppo
-python examples/quickstart_sandbox.py
-```
-
-`train` expects a fresh run directory. Each update saves a versioned checkpoint with raw model weights, exponential moving average (EMA) weights, optimizer state, and actor and random-number-generator state. `latest.pt` links to the newest checkpoint. Existing versioned checkpoints are retained. The example and training tests create separate subdirectories under `runs/` and retain them after exit. Version 0.1.0 exposes checkpoint evaluation and stores training state, with no CLI resume command.
-
-## Architecture
-
-| Layer | Responsibility |
-| --- | --- |
-| `opensts.env` | Simulator interface, binary observations, action masks, vector buffers and adapters |
-| `opensts.models` | Candidate-scoring policy, combat and macro heads, optional critic-only features and EMA |
-| `opensts.algos` | PPO, V-trace, teacher replay, and bounded search |
-| `opensts.bench` | Stratified scenario seeds, paired evaluation and confidence intervals |
-| `opensts.viz` | Append-only JSONL metrics, evaluations and decisions |
-
-For an STS2 host integration, set `STS2_GAME_DIR` to your installation and `OPENSTS_STS2_HOST` to the path of a compatible host. Instantiate `STS2CSharpBackend` in Python. The hosted protocol and candidate feature conventions are in [the architecture guide](docs/architecture.md). The included CLI trains and evaluates the sandbox. The Python backend and benchmark interfaces are the entry points for external hosts.
-
-## Benchmarking
-
-Tier 1 measures one combat. Tier 2 measures deck growth and rest choices across five encounters. Tier 3 measures a 15-encounter, three-act run. The default benchmark uses 256 scenarios balanced across difficulty strata. The 32-scenario quickstart checks that the pipeline runs. For comparisons, specify the weight version and action mode, pair scenario seeds, and report paired uncertainty for both win rate and floors cleared. See [benchmarks and baselines](docs/benchmarks-and-baselines.md) and [performance profiling](docs/performance-profiling.md).
-
-## Contributing
-
-Run `pytest -q` and the quickstart before proposing a change. Include the game or simulator version, feature schema, seeds, and action tape for a backend parity report. For throughput changes, record device layout, phase timings and accepted rows per second under equivalent workloads. Use original content and synthetic fixtures. Keep commercial game files, extracted catalogs and vocabulary, and local environment files outside contributions.
-
-## Environment and search performance
-
-```bash
 opensts profile --pipeline all --steps 20000
+opensts bench --tier tier2 --seeds 32 --policy heuristic
+opensts compare --a heuristic --b random --tier tier2 --seeds 32
 ```
 
-`PipelinedVecEnv` overlaps requests to multiple simulator subprocesses. `NativeVecEnv` runs the original sandbox rules in a C++17 core that writes observations directly to contiguous NumPy buffers. It compiles on first use with `clang++` or `g++`.
+These commands profile both accelerated pipelines, evaluate the heuristic on 32 Act 1 scenarios, and compare it with random legal actions on the same 32 scenarios. The standard suite uses 256 fixed scenario seeds balanced by difficulty. Use 512 or more when the expected difference calls for more scenarios. Win comparisons use the exact McNemar test, and 95% confidence intervals resample scenario pairs within each difficulty stratum.
 
-`WarmSearchPool` reuses backend processes and replays only the new actions when the next search extends a cached action tape. `AnytimeFrontierSearch` reuses successors of equivalent states, and `batched_policy_adapter` evaluates multiple observations in one model call. The [performance guide](docs/performance-profiling.md) explains the measurements and configuration.
+The Python example steps two native environments, steps two sandbox subprocesses through `PipelinedVecEnv`, then extends a search by one action so `WarmSearchPool` can reuse the previous state.
+
+```python
+from contextlib import ExitStack
+import sys
+
+from opensts.algos.search import SearchBudget
+from opensts.algos.search_pool import WarmSearchPool
+from opensts.bench.runner import HeuristicPolicy
+from opensts.env.backends.native_sandbox import NativeVecEnv
+from opensts.env.backends.rust_core import RustCoreBackend
+from opensts.env.backends.sandbox import SandboxBackend
+from opensts.env.base import PipelinedVecEnv
+from opensts.env.types import SeedConfig
+
+seeds = [SeedConfig(7), SeedConfig(8)]
+with NativeVecEnv(2) as env:
+    obs = env.reset(seeds)
+    env.step(obs.legal_mask.int().argmax(dim=1).tolist())
+
+# OpenSTS's synthetic sandbox host measures local subprocess transport.
+command = [sys.executable, "-m", "opensts.bench._profile_host", "0"]
+with ExitStack() as stack:
+    hosts = [stack.enter_context(RustCoreBackend(command)) for _ in seeds]
+    env = PipelinedVecEnv(hosts)
+    obs = env.reset(seeds)
+    env.step(obs.legal_mask.int().argmax(dim=1).tolist())
+
+policy = HeuristicPolicy().scores
+budget = SearchBudget(max_steps=64, horizon=3, particles=1)
+with WarmSearchPool(SandboxBackend, workers=2) as pool:
+    first = pool.search_parallel(seeds[0], (), policy, budget)
+    second = pool.search_parallel(seeds[0], (first.action,), policy, budget)
+    print(f"Next action: {second.action}, workers reusing state: {second.timing.incremental_hits}")
+```
+
+## Measured Pipeline Benchmarks
+
+These are previously recorded measurements from the bundled sandbox on Apple Silicon. The subprocess profile used four local synthetic hosts with a 1 ms delay per step. The search profile used matched sandbox scenarios, action histories, seeds, and search limits.
+
+| Workload | Measured result | Comparison |
+| --- | --- | --- |
+| Native vector stepping, 32 environments | **5,082,269 steps/s**, **88.26×** | C++17 sandbox vs Python sandbox under the same batched step and reset workload |
+| Pipelined stepping, four local hosts | **4.04×** throughput | Concurrent vs serial requests to the same synthetic hosts |
+| Native snapshot `memcpy` | **0.155 µs** per copy | Raw C API copy of a 216-byte state record |
+| Frontier search | **2.21×** speedup, **645 → 132** model forward calls | State deduplication and batched evaluation vs single-observation evaluation without deduplication |
+| Four-worker warm parallel search | **2.72×** speedup, **168 → 4** setup replay steps | Warm workers with batched evaluation and deduplication vs cold workers with the baseline evaluation path |
+
+See [performance profiling](docs/performance-profiling.md), the [architecture guide](docs/architecture.md), and [benchmarks and baselines](docs/benchmarks-and-baselines.md) for workload and comparison details.
+
+## Roadmap (In Development)
+
+- Integrate Masked PPO with Muon and EMA weights, V-trace / IMPALA, and Decoupled Teacher Replay into documented training pipelines. Validate multi-node training and publish reproducible RL baselines and a leaderboard.
+- Run multi-node benchmarks against real STS2 hosts and check that matched actions and seeds produce equivalent observations and outcomes.
+- Integrate a Rust rules core with the environment pipeline and validate replay equivalence.
+
+## License & Notice
+
+OpenSTS is licensed under the [MIT License](LICENSE). See the [third-party notice](NOTICE.md) for attribution and the terms of the optional local game integration.
