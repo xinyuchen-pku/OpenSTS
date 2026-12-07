@@ -1,0 +1,1 @@
+"""OpenSTS bench components."""
