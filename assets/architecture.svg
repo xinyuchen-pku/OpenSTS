@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1160" height="660" viewBox="0 0 1160 660"
      role="img" aria-labelledby="title description">
   <title id="title">OpenSTS Architecture</title>
-  <desc id="description">Three simulator backends feed the vector and wire bus. The bus exchanges data with search and reinforcement learning. Search and the bus feed evaluation.</desc>
+  <desc id="description">Simulator backends feed the vector, wire, and curriculum bus. Search workers exchange simulator state with the bus and observations and scores with policy and value models. HL-Gauss is an optional value head. The reduction in forward calls comes from batching and deduplication in the sandbox frontier search profile. Search connects to trainer and agent adapters. Episodes and metrics feed the benchmarks. Reinforcement learning training pipelines are in development.</desc>
   <defs>
     <style>
       text { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; fill: #0F172A; }
@@ -14,6 +14,7 @@
       .status { font-size: 10px; font-weight: 750; letter-spacing: .55px; }
       .center { text-anchor: middle; }
       .amber { color: #D97706; }
+      .sky { color: #0369A1; }
       .indigo { color: #4F46E5; }
       .teal { color: #0D9488; }
       .blue { color: #0284C7; }
@@ -31,6 +32,9 @@
     </marker>
     <marker id="arrow-indigo" viewBox="0 0 8 8" refX="8" refY="4" markerWidth="5" markerHeight="5" orient="auto">
       <path fill="#4F46E5" d="M0 0 8 4 0 8Z"/>
+    </marker>
+    <marker id="arrow-sky" viewBox="0 0 8 8" refX="8" refY="4" markerWidth="5" markerHeight="5" orient="auto">
+      <path fill="#0369A1" d="M0 0 8 4 0 8Z"/>
     </marker>
     <marker id="arrow-teal" viewBox="0 0 8 8" refX="8" refY="4" markerWidth="5" markerHeight="5" orient="auto">
       <path fill="#0D9488" d="M0 0 8 4 0 8Z"/>
@@ -86,51 +90,69 @@
   </g>
 
   <g id="reinforcement-learning">
-    <rect x="72" y="86" width="520" height="120" rx="12" fill="#FFFBEB" stroke="#D97706" stroke-width="1.8" stroke-dasharray="7 5"/>
-    <use href="#routes" x="92" y="102" width="22" height="22" class="amber"/>
-    <text x="122" y="119" class="section">RL Algorithms</text>
-    <rect x="437" y="102" width="135" height="22" rx="999" ry="11" class="status-pill" fill="#FEF3C7"/>
-    <text x="504.5" y="117" class="status center dev-text">IN DEVELOPMENT</text>
+    <rect x="72" y="86" width="328" height="120" rx="12" fill="#FFFBEB" stroke="#D97706" stroke-width="1.8" stroke-dasharray="7 5"/>
+    <use href="#routes" x="92" y="111" width="22" height="22" class="amber"/>
+    <text x="122" y="129" class="section">RL Training Pipelines</text>
+    <rect x="257" y="94" width="123" height="18" rx="9" fill="#FEF3C7"/>
+    <text x="318.5" y="107" class="status center dev-text">IN DEVELOPMENT</text>
     <g fill="#FFFFFF" stroke="#FCD68C" stroke-width="1.5">
-      <rect x="92" y="147" width="152" height="34" rx="17"/>
-      <rect x="256" y="147" width="152" height="34" rx="17"/>
-      <rect x="420" y="147" width="152" height="34" rx="17"/>
+      <rect x="92" y="141" width="140" height="24" rx="12"/>
+      <rect x="240" y="141" width="140" height="24" rx="12"/>
+      <rect x="166" y="172" width="140" height="24" rx="12"/>
     </g>
     <g class="label center">
-      <text x="168" y="168">Masked PPO (Muon)</text>
-      <text x="332" y="168">V-trace / IMPALA</text>
-      <text x="496" y="168">Teacher Replay</text>
+      <text x="162" y="157">Masked PPO (Muon)</text>
+      <text x="310" y="157">V-trace / IMPALA</text>
+      <text x="236" y="188">BC &amp; Teacher Replay</text>
+    </g>
+  </g>
+
+  <g id="trainer-adapters">
+    <rect x="416" y="86" width="328" height="120" rx="12" fill="#F0F9FF" stroke="#0369A1" stroke-width="1.8"/>
+    <use href="#plug" x="436" y="111" width="22" height="22" class="sky"/>
+    <text x="466" y="129" class="section">Trainer &amp; Agent Adapters</text>
+    <rect x="660" y="94" width="64" height="18" rx="9" fill="#E0F2FE"/>
+    <text x="692" y="107" class="status center bus-text">READY</text>
+    <g fill="#FFFFFF" stroke="#BAE6FD" stroke-width="1.5">
+      <rect x="436" y="141" width="140" height="24" rx="12"/>
+      <rect x="584" y="141" width="140" height="24" rx="12"/>
+      <rect x="510" y="172" width="140" height="24" rx="12"/>
+    </g>
+    <g class="label center">
+      <text x="506" y="157">PufferLib Vec</text>
+      <text x="654" y="157">SB3 MaskablePPO</text>
+      <text x="580" y="188">LLM / MCP Agent</text>
     </g>
   </g>
 
   <g id="benchmarks">
-    <rect x="608" y="86" width="480" height="120" rx="12" fill="#EEF2FF" stroke="#4F46E5" stroke-width="1.8"/>
-    <use href="#chart" x="628" y="102" width="22" height="22" class="indigo"/>
-    <text x="658" y="119" class="section">Benchmarks &amp; Eval</text>
-    <rect x="1004" y="102" width="64" height="22" rx="999" ry="11" class="status-pill" fill="#E0E7FF"/>
-    <text x="1036" y="117" class="status center eval-text">READY</text>
+    <rect x="760" y="86" width="328" height="120" rx="12" fill="#EEF2FF" stroke="#4F46E5" stroke-width="1.8"/>
+    <use href="#chart" x="780" y="111" width="22" height="22" class="indigo"/>
+    <text x="810" y="129" class="section">4-Track Benchmarks</text>
+    <rect x="1004" y="94" width="64" height="18" rx="9" fill="#E0E7FF"/>
+    <text x="1036" y="107" class="status center eval-text">READY</text>
     <g stroke="#A5B4FC" stroke-width="1.5">
-      <rect x="649" y="151" width="106" height="24" rx="8" fill="#FFFFFF"/>
-      <rect x="795" y="145" width="106" height="24" rx="8" fill="#F5F7FF"/>
-      <rect x="941" y="139" width="106" height="24" rx="8" fill="#E0E7FF"/>
+      <rect x="780" y="151" width="76" height="24" rx="8" fill="#FFFFFF"/>
+      <rect x="886" y="145" width="76" height="24" rx="8" fill="#F5F7FF"/>
+      <rect x="992" y="139" width="76" height="24" rx="8" fill="#E0E7FF"/>
     </g>
     <g class="connector indigo" marker-end="url(#arrow-indigo)">
-      <path d="M760 163h14v-6h16"/>
-      <path d="M906 157h14v-6h16"/>
+      <path d="M859 163h12v-6h12"/>
+      <path d="M965 157h12v-6h12"/>
     </g>
     <g class="label center">
-      <text x="702" y="167">Tier 1</text>
-      <text x="848" y="161">Tier 2</text>
-      <text x="994" y="155">Tier 3</text>
+      <text x="818" y="167">Tier 1</text>
+      <text x="924" y="161">Tier 2</text>
+      <text x="1030" y="155">Tier 3</text>
     </g>
-    <rect x="753" y="180" width="190" height="18" rx="9" fill="#FFFFFF"/>
-    <text x="848" y="193" class="tag center eval-text">256/512 Paired CI · JSONL</text>
+    <rect x="829" y="180" width="190" height="18" rx="9" fill="#FFFFFF"/>
+    <text x="924" y="193" class="tag center eval-text">256/512 Paired CI · JSONL</text>
   </g>
 
   <g id="search">
     <rect x="72" y="244" width="1016" height="120" rx="12" fill="#F0FDFA" stroke="#0D9488" stroke-width="1.8"/>
     <use href="#layers" x="92" y="253" width="22" height="22" class="teal"/>
-    <text x="122" y="270" class="section">Search Pipeline</text>
+    <text x="122" y="270" class="section">Search &amp; Model Pipeline</text>
     <rect x="1004" y="253" width="64" height="22" rx="999" ry="11" class="status-pill" fill="#CCFBF1"/>
     <text x="1036" y="268" class="status center search-text">READY</text>
     <g fill="#FFFFFF" stroke="#99E3DA" stroke-width="1.5">
@@ -141,7 +163,7 @@
     <g class="module center">
       <text x="216" y="300">WarmSearchPool</text>
       <text x="580" y="300">Frontier / Rollout</text>
-      <text x="944" y="300">Batched Policy / Value</text>
+      <text x="944" y="300">Entity / Transformer</text>
     </g>
     <g class="center">
       <use href="#worker" x="132" y="304" width="38" height="22"/>
@@ -154,12 +176,12 @@
       </g>
       <text x="216" y="341" class="tag">incremental cursor</text>
       <g class="tag search-text">
-        <rect x="476" y="314" width="82" height="22" rx="11" fill="#F0FDFA"/>
-        <text x="517" y="329">TT Dedup</text>
-        <rect x="565" y="314" width="119" height="22" rx="11" fill="#CCFBF1"/>
-        <text x="624.5" y="329">Sparse Replay · 2.72x</text>
-        <rect x="887" y="314" width="114" height="22" rx="11" fill="#CCFBF1"/>
-        <text x="944" y="329">-80% forwards</text>
+        <rect x="471" y="314" width="78" height="22" rx="11" fill="#F0FDFA"/>
+        <text x="510" y="329">TT Dedup</text>
+        <rect x="557" y="314" width="132" height="22" rx="11" fill="#CCFBF1"/>
+        <text x="623" y="329">Sparse Replay · 2.72x</text>
+        <rect x="873" y="314" width="142" height="22" rx="11" fill="#CCFBF1"/>
+        <text x="944" y="329">HL-Gauss · -80% fwd</text>
       </g>
     </g>
     <g class="connector teal" marker-end="url(#arrow-teal)">
@@ -169,34 +191,35 @@
     <g class="tag center search-text">
       <rect x="351" y="308" width="94" height="18" rx="9" class="flow-label"/>
       <text x="398" y="321">snapshot / step</text>
-      <rect x="740" y="295" width="44" height="18" rx="9" fill="#FFFFFF" stroke="#BDEEE8"/>
-      <text x="762" y="308">obs</text>
-      <rect x="735" y="321" width="54" height="18" rx="9" fill="#FFFFFF" stroke="#BDEEE8"/>
-      <text x="762" y="334">scores</text>
+      <rect x="722" y="308" width="80" height="18" rx="9" class="flow-label"/>
+      <text x="762" y="321">obs / scores</text>
     </g>
   </g>
 
   <g id="vector-wire-bus">
     <rect x="72" y="402" width="1016" height="84" rx="12" fill="#F0F9FF" stroke="#0284C7" stroke-width="1.8"/>
     <use href="#bus" x="92" y="409" width="22" height="22" class="blue"/>
-    <text x="122" y="426" class="section">Unified Vector &amp; Wire Bus</text>
+    <text x="122" y="426" class="section">Unified Vector, Wire &amp; Curriculum Bus</text>
     <rect x="1004" y="409" width="64" height="22" rx="999" ry="11" class="status-pill" fill="#E0F2FE"/>
     <text x="1036" y="424" class="status center bus-text">READY</text>
     <path d="M92 454H1068m-976 5H1068" fill="none" stroke="#7DD3FC" stroke-width="1.5"/>
     <g fill="#FFFFFF" stroke="#BAE6FD" stroke-width="1.5">
-      <rect x="92" y="435" width="280" height="41" rx="8"/>
-      <rect x="440" y="435" width="280" height="41" rx="8"/>
-      <rect x="788" y="435" width="280" height="41" rx="8"/>
+      <rect x="92" y="435" width="214" height="41" rx="8"/>
+      <rect x="346" y="435" width="214" height="41" rx="8"/>
+      <rect x="600" y="435" width="214" height="41" rx="8"/>
+      <rect x="854" y="435" width="214" height="41" rx="8"/>
     </g>
     <g class="module center">
-      <text x="232" y="452">Zero-Copy Buffers</text>
-      <text x="580" y="452">PipelinedVecEnv</text>
-      <text x="928" y="452">Binary Wire &amp; Parity</text>
+      <text x="199" y="452">Zero-Copy Buffers</text>
+      <text x="453" y="452">PipelinedVecEnv</text>
+      <text x="707" y="452">Curriculum</text>
+      <text x="961" y="452">Wire &amp; Parity</text>
     </g>
     <g class="tag center bus-text">
-      <text x="232" y="468">NumPy / Torch</text>
-      <text x="580" y="468">selectors · 4.04x</text>
-      <text x="928" y="468">Little-Endian · Replay Check</text>
+      <text x="199" y="468">NumPy / Torch</text>
+      <text x="453" y="468">selectors · 4.04x</text>
+      <text x="707" y="468">Failure Restart</text>
+      <text x="961" y="468">Binary · Replay</text>
     </g>
   </g>
 
@@ -230,10 +253,11 @@
     <g class="connector amber" marker-end="url(#arrow-amber)">
       <path d="M71 124H23V451H71"/>
       <path d="M71 426H47V147H71"/>
-      <path d="M332 207V243" stroke-dasharray="4 3"/>
+      <path d="M236 207V243" stroke-dasharray="4 3"/>
     </g>
+    <path d="M580 243V207" class="connector sky" marker-end="url(#arrow-sky)"/>
     <g class="connector indigo" marker-end="url(#arrow-indigo)">
-      <path d="M881 243V207"/>
+      <path d="M924 243V207"/>
       <path d="M1089 449H1120V165H1089"/>
     </g>
     <path d="M535 365V401" class="connector teal" marker-end="url(#arrow-teal)"/>
@@ -255,8 +279,8 @@
         <rect x="-28" y="-9" width="56" height="18" rx="9" class="flow-label"/>
         <text y="4" class="eval-text">metrics</text>
       </g>
-      <rect x="847" y="216" width="68" height="18" rx="9" class="flow-label"/>
-      <text x="881" y="229" class="eval-text">episodes</text>
+      <rect x="890" y="216" width="68" height="18" rx="9" class="flow-label"/>
+      <text x="924" y="229" class="eval-text">episodes</text>
       <rect x="541" y="374" width="78" height="18" rx="9" class="flow-label"/>
       <text x="580" y="387" class="bus-text">step / rewind</text>
       <rect x="174" y="498" width="116" height="18" rx="9" class="flow-label"/>

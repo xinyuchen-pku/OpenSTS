@@ -4,16 +4,17 @@
 
 # OpenSTS
 
-OpenSTS 是一个采用 MIT 许可证的 Python 平台，用于牌组构筑类 Roguelike 游戏的模拟、搜索和可复现评测。开源预览版提供原创的 CPU 沙盒、经过加速的环境与搜索流程，以及支持配对统计的分层基准测试。
+OpenSTS 是一个采用 MIT 许可证的 Python 平台，用于牌组构筑类 Roguelike 游戏的模拟、搜索和可复现评测。平台提供 CPU 沙盒、策略和价值模型、训练框架与智能体适配器，以及分层基准测试。
 
 ## 组件状态
 
 | 组件 | 状态 | 当前范围 |
 | --- | --- | --- |
-| 环境流程 | **可用** | Python 沙盒、C++17 原生批量环境，以及连接兼容本地子进程的适配器 |
-| 搜索流程 | **可用** | 可复用的搜索工作线程、带预算上限的前沿搜索，以及使用价值估计的向前模拟 |
-| 分层基准与配对统计 | **可用** | 三档沙盒评测、配对策略比较，以及逐条追加的 JSONL 运行记录 |
-| 强化学习算法集成与训练流程 | **正在开发中** | 带动作掩码的 PPO（Muon 优化器与指数移动平均权重，简称 EMA）、V-trace / IMPALA、解耦教师回放、多节点训练、公开强化学习基线和排行榜 |
+| 环境与课程学习流程 | **可用** | Python 沙盒、C++17 原生批量核心、子进程主机适配器，以及与模拟后端解耦的 `UniformCurriculum`（均匀采样）和 `FailureDrivenRestartCurriculum`（从失败记录中重启） |
+| 搜索流程与模型 | **可用** | `WarmSearchPool`、支持等价状态去重和批量模型计算的前沿搜索与向前模拟，以及 `EntityActorCritic` 和 `EntityTransformerActorCritic`。后者可选 HL-Gauss 价值头。 |
+| 框架与智能体适配器 | **可用** | `PufferVecAdapter`、为 SB3-contrib `MaskablePPO` 提供 `action_masks()` 的 `GymMaskableEnv`，以及供求解器和 LLM/MCP 智能体使用的 `DecisionAgent` 与 `StructuredTextSerializer` |
+| 四轨分层基准与配对统计 | **可用** | Tier 1–3 套件，四条评测轨道（`zero_search_greedy`、`test_time_search`、`pure_solver`、`llm_agent`），McNemar 精确检验、配对重采样置信区间，以及 JSONL 运行记录 |
+| 强化学习训练流程与公开基线 | **正在开发中** | 完整的多节点训练流程、可复现的 PPO / V-trace / 行为克隆（BC）/ 教师回放基准曲线，以及公开排行榜。`opensts.algos` 已提供实验性训练模块。 |
 
 ## 架构
 
@@ -22,11 +23,14 @@ OpenSTS 是一个采用 MIT 许可证的 Python 平台，用于牌组构筑类 R
 | 模块 | 职责 |
 | --- | --- |
 | `opensts.env` | 观测数据、合法动作掩码、批量缓冲区、主机通信协议及回放一致性检查 |
+| `opensts.env.curriculum` | 抽取场景种子，从已记录的失败点重启 |
 | `opensts.algos.search`、`opensts.algos.search_pool` | 限定预算的搜索、批量策略计算及后端状态复用 |
+| `opensts.models` | 计算动作分数和价值估计的实体模型及实体 Transformer |
+| `opensts.algos.registry`、`opensts.algos.bc` | 查询算法组件与评测轨道名称，以及通过专家动作进行有监督的行为克隆 |
+| `opensts.trainers` | 批量环境与 Gymnasium 封装、智能体接口和结构化文本转换 |
 | `opensts.bench`、`opensts.viz` | 基准测试套件、配对统计，以及每行一个 JSON 事件的运行记录 |
-| `opensts.models`、`opensts.algos` 中的训练模块 | 策略模型、价值模型及实验性训练代码 |
 
-主机通信协议和观测数据格式见[架构指南](docs/architecture.md)。五个架构维度与评测规则见[算法与训练框架分类](docs/algorithm-taxonomy.md)。
+五个架构维度见[算法与训练框架分类](docs/algorithm-taxonomy.md)，主机通信协议见[架构指南](docs/architecture.md)。计时方法见[性能分析](docs/performance-profiling.md)，评测与结果汇报见[基准与基线](docs/benchmarks-and-baselines.md)。
 
 ## 安装
 
@@ -98,11 +102,9 @@ with WarmSearchPool(SandboxBackend, workers=2) as pool:
 | 前沿搜索 | **2.21 倍**加速，模型前向调用从 **645 次降到 132 次** | 对比状态去重和批量计算，与逐条计算且不去重的方案 |
 | 四个已就绪的搜索工作线程并行运行 | **2.72 倍**加速，准备阶段回放从 **168 步降到 4 步** | 复用工作线程、批量计算并去重，与重新初始化工作线程及原有计算方式相比 |
 
-测试方法和比较条件见[性能分析](docs/performance-profiling.md)、[架构指南](docs/architecture.md)和[基准与基线](docs/benchmarks-and-baselines.md)。
-
 ## 路线图（正在开发中）
 
-- 将带动作掩码的 PPO（Muon 优化器和 EMA 权重）、V-trace / IMPALA 及解耦教师回放接入训练流程，并为这些流程提供文档。验证多节点训练并发布可复现的强化学习基线和排行榜。
+- 为带动作掩码的 PPO（Muon 优化器和 EMA 权重）、V-trace / IMPALA、行为克隆及解耦教师回放提供完整的训练流程文档。验证多节点训练并发布可复现的强化学习基线和排行榜。
 - 使用真实 STS2 主机执行多节点基准，检查在相同动作和种子下，观测与运行结果是否一致。
 - 将 Rust 规则核心接入环境流程，并验证回放一致性。
 

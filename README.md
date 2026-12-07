@@ -4,16 +4,17 @@
 
 # OpenSTS
 
-OpenSTS is an MIT-licensed Python platform for simulation, search, and reproducible evaluation in deckbuilding roguelikes. The open-source preview includes an original CPU sandbox, accelerated environment and search pipelines, and stratified benchmarks with paired statistics.
+OpenSTS is an MIT-licensed Python platform for simulation, search, and reproducible evaluation in deckbuilding roguelikes. It includes a CPU sandbox, policy and value models, adapters for trainers and agents, and stratified benchmarks.
 
 ## Component Status
 
 | Component | Status | Scope |
 | --- | --- | --- |
-| Environment Pipeline | **Ready** | Python sandbox, native C++17 vector environment, and adapters for compatible local subprocess hosts |
-| Search Pipeline | **Ready** | Reusable search workers, bounded frontier search, and value-guided rollouts |
-| Stratified Benchmarks & Paired Stats | **Ready** | Three sandbox suites, paired policy comparisons, and append-only JSONL telemetry |
-| RL Algorithm Integrations & Training Pipelines | **In Development** | Masked PPO with Muon and exponential moving average (EMA) weights, V-trace / IMPALA, Decoupled Teacher Replay, multi-node training, public RL baselines, and a leaderboard |
+| Environment & Curriculum Pipeline | **Ready** | Python sandbox, native C++17 vector core, subprocess host adapters, and backend-independent `UniformCurriculum` and `FailureDrivenRestartCurriculum` episode starts |
+| Search Pipeline & Models | **Ready** | `WarmSearchPool`, frontier and rollout search with transposition deduplication and batched evaluation, `EntityActorCritic`, and `EntityTransformerActorCritic` with an optional HL-Gauss critic |
+| Framework & Agent Adapters | **Ready** | `PufferVecAdapter`, `GymMaskableEnv` (`action_masks()` for SB3-contrib `MaskablePPO`), and `DecisionAgent` with `StructuredTextSerializer` for solvers and LLM/MCP agents |
+| Stratified 4-Track Benchmarks & Paired Stats | **Ready** | Tier 1–3 suites, four evaluation tracks (`zero_search_greedy`, `test_time_search`, `pure_solver`, `llm_agent`), exact McNemar tests and paired bootstrap confidence intervals, and JSONL telemetry |
+| RL Training Pipelines & Public Baselines | **In Development** | Full multi-node training harnesses, reproducible PPO / V-trace / BC / Teacher Replay benchmark curves, and a public leaderboard. Experimental learner modules are available in `opensts.algos`. |
 
 ## Architecture
 
@@ -22,11 +23,14 @@ OpenSTS is an MIT-licensed Python platform for simulation, search, and reproduci
 | Module | Responsibility |
 | --- | --- |
 | `opensts.env` | Observations, legal-action masks, vector buffers, host protocol, and replay equivalence checks |
+| `opensts.env.curriculum` | Seed sampling and restarts from recorded failures |
 | `opensts.algos.search`, `opensts.algos.search_pool` | Budgeted search, batched policy evaluation, and reusable backend state |
+| `opensts.models` | Entity and entity Transformer models for action scores and value estimates |
+| `opensts.algos.registry`, `opensts.algos.bc` | Algorithm discovery, evaluation track names, and supervised learning from expert actions (behavior cloning) |
+| `opensts.trainers` | Vector and Gymnasium wrappers, agent interface, and text serialization |
 | `opensts.bench`, `opensts.viz` | Benchmark suites, paired statistics, and telemetry stored as one JSON event per line |
-| `opensts.models`, learner modules in `opensts.algos` | Policy and value models and experimental learner code |
 
-See the [architecture guide](docs/architecture.md) for the host protocol and observation format. The [algorithm and training framework taxonomy](docs/algorithm-taxonomy.md) describes the five architecture axes and evaluation tracks.
+See the [algorithm and training framework taxonomy](docs/algorithm-taxonomy.md) for the five architecture axes and the [architecture guide](docs/architecture.md) for the host protocol. See [performance profiling](docs/performance-profiling.md) for timing methods and [benchmarks and baselines](docs/benchmarks-and-baselines.md) for evaluation and reporting.
 
 ## Installation
 
@@ -98,11 +102,9 @@ These are previously recorded measurements from the bundled sandbox on Apple Sil
 | Frontier search | **2.21×** speedup, **645 → 132** model forward calls | State deduplication and batched evaluation vs single-observation evaluation without deduplication |
 | Four-worker warm parallel search | **2.72×** speedup, **168 → 4** setup replay steps | Warm workers with batched evaluation and deduplication vs cold workers with the baseline evaluation path |
 
-See [performance profiling](docs/performance-profiling.md), the [architecture guide](docs/architecture.md), and [benchmarks and baselines](docs/benchmarks-and-baselines.md) for workload and comparison details.
-
 ## Roadmap (In Development)
 
-- Integrate Masked PPO with Muon and EMA weights, V-trace / IMPALA, and Decoupled Teacher Replay into documented training pipelines. Validate multi-node training and publish reproducible RL baselines and a leaderboard.
+- Document full training pipelines for Masked PPO with Muon and EMA weights, V-trace / IMPALA, behavior cloning, and Decoupled Teacher Replay. Validate multi-node training and publish reproducible RL baselines and a leaderboard.
 - Run multi-node benchmarks against real STS2 hosts and check that matched actions and seeds produce equivalent observations and outcomes.
 - Integrate a Rust rules core with the environment pipeline and validate replay equivalence.
 
