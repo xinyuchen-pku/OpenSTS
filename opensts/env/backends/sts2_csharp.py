@@ -15,6 +15,8 @@ class STS2Config:
     host_args: tuple[str, ...] = ()
     compact_observation: bool = True
     short_step: bool = True
+    creature_cache: bool = True
+    map_cache: bool = True
 
 
 class STS2CSharpBackend(StdioBackend):
@@ -42,5 +44,7 @@ class STS2CSharpBackend(StdioBackend):
             if dotnet is None:
                 raise RuntimeError("Install the .NET runtime required by your host or supply a self-contained host executable")
             command.insert(0, dotnet)
-        super().__init__(command, env={"STS2_GAME_DIR": str(game_dir)},
+        flags = ("creature_cache", "map_cache", "compact_observation", "short_step")
+        env = {f"OPENSTS_{name.upper()}": "1" if getattr(config, name) else "0" for name in flags}
+        super().__init__(command, env={"STS2_GAME_DIR": str(game_dir), **env},
                          compact_observation=config.compact_observation, short_step=config.short_step)

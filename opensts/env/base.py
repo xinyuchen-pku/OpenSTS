@@ -2,7 +2,8 @@
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, fields
-from typing import Any, Sequence
+import selectors
+from typing import Any, Iterator, Sequence
 
 import numpy as np
 import torch
@@ -48,6 +49,11 @@ class EnvBackend(ABC):
     def resource_dominance(self) -> tuple[object, tuple[float, ...]] | None:
         """Return a comparable state key and monotone resources if supported."""
         return None
+
+    def search_state(self, remaining: int, *, canonical: bool = True
+                     ) -> tuple[object | None, tuple[object, tuple[float, ...]] | None]:
+        """Return an exact search key and an optional resource-dominance key."""
+        return None, self.resource_dominance()
 
     def close(self) -> None:
         """Release backend resources, if any."""
@@ -113,7 +119,12 @@ class OpenSTSVecEnv:
         if len(seeds) != len(self.backends):
             raise ValueError("Provide one seed configuration per backend")
         observations = [backend.reset(seed) for backend, seed in zip(self.backends, seeds, strict=True)]
-        first = observations[0]
+        self._allocate(observations[0])
+        for index, obs in enumerate(observations):
+            self._write(index, obs)
+        return self.tensors()
+
+    def _allocate(self, first: Observation) -> None:
         entities, candidates, private = self.capacities
         n = len(self.backends)
         if self._storage is None:
@@ -125,9 +136,6 @@ class OpenSTSVecEnv:
                 np.zeros((n, private if private is not None else (0 if first.private is None else first.private.size)), np.float32),
                 np.zeros(n, np.bool_), np.zeros(n, np.int64),
             )
-        for index, obs in enumerate(observations):
-            self._write(index, obs)
-        return self.tensors()
 
     def _buffers(self) -> tuple[np.ndarray, ...]:
         if self._storage is None:
@@ -160,8 +168,7 @@ class OpenSTSVecEnv:
     def tensors(self, device: torch.device | str = "cpu") -> TensorObservation:
         return TensorObservation(*(torch.from_numpy(buffer).to(device) for buffer in self._buffers()))
 
-    def step(self, actions: Sequence[int], *, partial: bool = False) -> list[StepResult]:
-        """Step all actors, or the leading actors during a partial final batch."""
+    def _validate_actions(self, actions: Sequence[int], partial: bool) -> None:
         mask = self._buffers()[2]
         count = len(actions)
         if not 0 < count <= len(self.backends) or (not partial and count != len(self.backends)):
@@ -169,7 +176,87 @@ class OpenSTSVecEnv:
         for row, action in zip(mask[:count], actions, strict=True):
             if not isinstance(action, (int, np.integer)) or not 0 <= action < len(row) or not row[action]:
                 raise ValueError(f"Illegal vector action: {action}")
-        results = [backend.step(action) for backend, action in zip(self.backends[:count], actions, strict=True)]
+
+    def step(self, actions: Sequence[int], *, partial: bool = False) -> list[StepResult]:
+        """Step all actors, or the leading actors during a partial final batch."""
+        self._validate_actions(actions, partial)
+        results = [backend.step(action) for backend, action in zip(self.backends, actions)]
         for index, result in enumerate(results):
             self._write(index, result.obs)
         return results
+
+
+class PipelinedVecEnv(OpenSTSVecEnv):
+    """Overlap subprocess requests and collect complete replies in readiness order."""
+
+    def __init__(self, backends: Sequence[EnvBackend], **capacities: int | None) -> None:
+        from .backends._stdio import StdioBackend
+
+        super().__init__(backends, **capacities)
+        self._pipelined = all(isinstance(backend, StdioBackend) for backend in self.backends)
+        if self._pipelined and len(set(self.backends)) != len(self.backends):
+            raise ValueError("Each vector row requires a separate host")
+
+    def _exchange(self, operation: str, values: Sequence) -> Iterator[tuple[int, Any]]:
+        errors: list[Exception] = []
+        with selectors.DefaultSelector() as selector:
+            for index, (backend, value) in enumerate(zip(self.backends, values)):
+                try:
+                    fd = backend.stdout_fd
+                    getattr(backend, f"send_{operation}")(value)
+                    selector.register(fd, selectors.EVENT_READ, (index, getattr(backend, f"recv_{operation}")))
+                except (ValueError, RuntimeError, OSError) as error:
+                    errors.append(error)
+            while selector.get_map():
+                for key, _ in selector.select():
+                    index, receive = key.data
+                    try:
+                        response = receive(block=False)
+                    except (ValueError, RuntimeError, OSError) as error:
+                        errors.append(error)
+                        selector.unregister(key.fd)
+                    else:
+                        if response is not None:
+                            selector.unregister(key.fd)
+                            yield index, response
+        if errors:
+            raise errors[0]
+
+    def reset(self, seeds: Sequence[SeedConfig]) -> TensorObservation:
+        if not self._pipelined:
+            return super().reset(seeds)
+        if len(seeds) != len(self.backends):
+            raise ValueError("Provide one seed configuration per backend")
+        early = []
+        errors = []
+        for index, obs in self._exchange("reset", seeds):
+            if index == 0:
+                self._allocate(obs)
+            if self._storage is None:
+                early.append((index, obs))
+            else:
+                try:
+                    self._write(index, obs)
+                except ValueError as error:
+                    errors.append(error)
+        if errors:
+            raise errors[0]
+        for index, obs in early:
+            self._write(index, obs)
+        return self.tensors()
+
+    def step(self, actions: Sequence[int], *, partial: bool = False) -> list[StepResult]:
+        if not self._pipelined:
+            return super().step(actions, partial=partial)
+        self._validate_actions(actions, partial)
+        results: dict[int, StepResult] = {}
+        errors = []
+        for index, result in self._exchange("step", actions):
+            results[index] = result
+            try:
+                self._write(index, result.obs)
+            except ValueError as error:
+                errors.append(error)
+        if errors:
+            raise errors[0]
+        return [results[index] for index in range(len(actions))]

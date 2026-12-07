@@ -37,3 +37,21 @@ Online pairwise supervision reached about 0.12%–0.26% of PPO rows. One sample 
 ## Comparing two backends
 
 Use the same simulator rules, tier, scenario seeds, action tape, hidden draws, feature contract, legal action order and episode limits. Match batching and concurrency and report hardware, thread count and device placement. Verify exact parity before timing an implementation change intended to preserve semantics. Compare simulator-only, host-plus-transport and full learner throughput as separate measurements. Use repeated runs after warmup and report medians and variation. Keep end-to-end costs for process startup, initialization, model inference, and I/O visible. For reward and win-rate comparisons, use the [benchmark guide](benchmarks-and-baselines.md).
+
+## Measure the accelerated pipelines locally
+
+```bash
+opensts profile --pipeline env --steps 20000
+opensts profile --pipeline search --steps 20000
+opensts profile --pipeline all --steps 20000
+```
+
+The environment profile runs the same decision and reset schedule through Python and C++. It reports steps per second for one environment and for 32 environments, snapshot capture and rewind latency, and the raw C snapshot copy latency. The subprocess comparison uses four synthetic hosts, each with a 1 ms delay per decision. Startup and compilation are outside the throughput measurement. The profile checks observations, legal actions, and outcomes before timing.
+
+- `PipelinedVecEnv` in `opensts.env.base` sends each batch to all subprocess hosts before collecting their replies. It uses the usual synchronous vector path with in-process backends. `STS2Config` passes `OPENSTS_CREATURE_CACHE`, `OPENSTS_MAP_CACHE`, `OPENSTS_COMPACT_OBSERVATION`, and `OPENSTS_SHORT_STEP` as `1` or `0` to a compatible host. The last two flags also control whether the client requests compact observations and sends short step commands.
+- `NativeSandboxBackend` and `NativeVecEnv` in `opensts.env.backends.native_sandbox` compile a dependency-free C++17 library on first use. `build_native_library()` accepts an explicit build directory and honors `CXX` and `XDG_CACHE_HOME`. The native sandbox uses the same two SplitMix64 random streams as `SandboxBackend(rng="splitmix64")`. Python's default seed behavior is unchanged. Native vector CPU tensors and batch results share preallocated storage. Copy any rows you need to keep across writes. The C header documents how to supply contiguous buffers directly.
+
+The search profile uses the same model, action tape, scenario seed, and search seed in each comparison. It reports wall-clock latency, simulator transitions, expanded nodes, and neural forward calls for single-observation and batched policy evaluation. It also compares a cold four-worker pool with a warm pool advancing the same four backends by one action. The setup measurements reflect the bundled sandbox. External host startup and replay costs depend on the host.
+
+- `batched_policy_adapter(model)` evaluates frontier siblings or parallel rollout tails together. `SearchBudget(deduplicate=True)` allows `AnytimeFrontierSearch` to reuse successors of equivalent states while retaining a separate score for every root action. Sandbox keys include hidden random streams and preserve discard order whenever a shuffle could occur before the horizon.
+- `WarmSearchPool` in `opensts.algos.search_pool` holds reversible backends open across searches. `search_parallel(seeds, action_tape, policy, budget, partition_depth=1)` checks that workers agree on the root, reuses matching tape prefixes, and distributes root partitions as workers become available. `partition_depth=2` also splits work by second-action rank. The result includes setup and search times, replay counts, and transitions. Complete searches merge per-particle scores before averaging. With a tight transition budget, partitioned and serial searches can visit different nodes.

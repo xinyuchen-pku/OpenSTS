@@ -52,6 +52,48 @@ CARDS = (
 )
 
 
+class _SplitMix64:
+    """Explicit unsigned 64-bit random stream shared with the C++ sandbox."""
+
+    _mask = (1 << 64) - 1
+
+    def __init__(self) -> None:
+        self.state = 0
+
+    def seed(self, seed: int) -> None:
+        self.state = seed & self._mask
+
+    def getstate(self) -> int:
+        return self.state
+
+    def setstate(self, state: int) -> None:
+        self.state = state
+
+    def randrange(self, stop: int) -> int:
+        # Reject the incomplete prefix of the 64-bit range before reducing modulo stop.
+        threshold = (1 << 64) % stop
+        while True:
+            self.state = (self.state + 0x9E3779B97F4A7C15) & self._mask
+            z = self.state
+            z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & self._mask
+            z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & self._mask
+            z ^= z >> 31
+            if z >= threshold:
+                return z % stop
+
+    def shuffle(self, items: list[int]) -> None:
+        for index in range(len(items) - 1, 0, -1):
+            other = self.randrange(index + 1)
+            items[index], items[other] = items[other], items[index]
+
+    def sample(self, items: list[int], count: int) -> list[int]:
+        pool = items.copy()
+        for index in range(count):
+            other = index + self.randrange(len(pool) - index)
+            pool[index], pool[other] = pool[other], pool[index]
+        return pool[:count]
+
+
 @dataclass(slots=True)
 class _State:
     hp: int = 34
@@ -91,14 +133,16 @@ class SandboxBackend(EnvBackend):
     max_candidates = 12
     max_hp = 34
 
-    def __init__(self, tier: Tier = "tier1", *, stratum: int | None = None, max_steps: int = 600) -> None:
-        if tier not in FLOORS or stratum not in (None, 0, 1, 2) or max_steps <= 0:
+    def __init__(self, tier: Tier = "tier1", *, stratum: int | None = None, max_steps: int = 600,
+                 rng: Literal["python", "splitmix64"] = "python") -> None:
+        if tier not in FLOORS or stratum not in (None, 0, 1, 2) or max_steps <= 0 or rng not in ("python", "splitmix64"):
             raise ValueError("Invalid sandbox tier, stratum or decision limit")
         self.tier, self.stratum, self.max_steps = tier, stratum, max_steps
         self._state: _State | None = None
         self._observation: Observation | None = None
-        self._scenario = random.Random()
-        self._draw_rng = random.Random()
+        rng_type = _SplitMix64 if rng == "splitmix64" else random.Random
+        self._scenario = rng_type()
+        self._draw_rng = rng_type()
         self._owner = object()
         self._profile = 0
 
@@ -331,14 +375,27 @@ class SandboxBackend(EnvBackend):
         self._draw_rng.shuffle(self.state.draw)
         self._observation = None
 
+    def _search_key(self, discard: tuple[int, ...]) -> tuple:
+        s = self.state
+        return (s.enemy_hp, s.enemy_max, s.attack_base, s.enemy_guard, s.energy, s.weak, s.vulnerable, s.power,
+                s.potions, s.relics, s.floor, s.cleared, s.turn, s.step, s.phase, tuple(s.deck), tuple(s.hand),
+                tuple(s.draw), discard, tuple(s.offers), s.terminated, s.truncated, self._profile,
+                self._scenario.getstate(), self._draw_rng.getstate())
+
     def resource_dominance(self) -> tuple[object, tuple[float, ...]]:
         """Only compare states identical apart from HP and block."""
         s = self.state
-        key = (s.enemy_hp, s.enemy_max, s.attack_base, s.enemy_guard, s.energy, s.weak, s.vulnerable, s.power,
-               s.potions, s.relics, s.floor, s.cleared, s.turn, s.step, s.phase, tuple(s.deck), tuple(s.hand),
-               tuple(s.draw), tuple(s.discard), tuple(s.offers), self._profile, self._scenario.getstate(),
-               self._draw_rng.getstate())
-        return key, (float(s.hp), float(s.block))
+        return self._search_key(tuple(s.discard)), (float(s.hp), float(s.block))
+
+    def search_state(self, remaining: int, *, canonical: bool = True
+                     ) -> tuple[object | None, tuple[object, tuple[float, ...]]]:
+        s = self.state
+        # Each action draws at most four cards. Until a shuffle can occur,
+        # discard order cannot affect observations or any legal successor.
+        discard = sorted(s.discard) if canonical and len(s.draw) >= 4 * remaining else s.discard
+        key = self._search_key(tuple(discard))
+        resources = (float(s.hp), float(s.block))
+        return (self.tier, self.max_steps, key, resources) if canonical else None, (key, resources)
 
     def export_state(self) -> dict[str, object]:
         """Serialize the live simulation and both random streams using primitives."""

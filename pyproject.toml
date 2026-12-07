@@ -23,6 +23,7 @@ include = ["opensts*"]
 
 [tool.setuptools.package-data]
 opensts = ["py.typed"]
+"opensts.env.native" = ["*.cpp", "*.h"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

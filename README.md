@@ -47,3 +47,13 @@ Tier 1 measures one combat. Tier 2 measures deck growth and rest choices across 
 ## Contributing
 
 Run `pytest -q` and the quickstart before proposing a change. Include the game or simulator version, feature schema, seeds, and action tape for a backend parity report. For throughput changes, record device layout, phase timings and accepted rows per second under equivalent workloads. Use original content and synthetic fixtures. Keep commercial game files, extracted catalogs and vocabulary, and local environment files outside contributions.
+
+## Environment and search performance
+
+```bash
+opensts profile --pipeline all --steps 20000
+```
+
+`PipelinedVecEnv` overlaps requests to multiple simulator subprocesses. `NativeVecEnv` runs the original sandbox rules in a C++17 core that writes observations directly to contiguous NumPy buffers. It compiles on first use with `clang++` or `g++`.
+
+`WarmSearchPool` reuses backend processes and replays only the new actions when the next search extends a cached action tape. `AnytimeFrontierSearch` reuses successors of equivalent states, and `batched_policy_adapter` evaluates multiple observations in one model call. The [performance guide](docs/performance-profiling.md) explains the measurements and configuration.

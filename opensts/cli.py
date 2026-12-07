@@ -227,9 +227,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     compare.add_argument("--format", choices=("markdown", "json"), default="markdown")
     inspect = commands.add_parser("inspect", help="read metrics and decision telemetry")
     inspect.add_argument("--run-dir", type=Path, required=True)
-    profile = commands.add_parser("profile", help="measure single-process sandbox throughput")
+    profile = commands.add_parser("profile", help="measure sandbox throughput or compare accelerated pipelines")
     profile.add_argument("--backend", choices=("sandbox",), default="sandbox")
     profile.add_argument("--steps", type=int, default=2000)
+    profile.add_argument("--pipeline", choices=("env", "search", "all"),
+                         help="profile the environment, search, or both accelerated pipelines")
     args = parser.parse_args(argv)
     try:
         if args.command == "train":
@@ -237,7 +239,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.command == "inspect":
             print(inspect_run(args.run_dir))
         elif args.command == "profile":
-            _print_json(profile_sandbox(args.steps))
+            if args.pipeline is None:
+                _print_json(profile_sandbox(args.steps))
+            else:
+                from .bench.profiling import profile_environment, profile_search
+
+                report = {}
+                if args.pipeline in ("env", "all"):
+                    report["env"] = profile_environment(args.steps)
+                if args.pipeline in ("search", "all"):
+                    with torch.random.fork_rng(devices=[]):
+                        torch.manual_seed(18)
+                        report["search"] = profile_search(args.steps, sandbox_model())
+                _print_json(report)
         else:
             torch.set_num_threads(1)
             scenarios = SUITES[args.tier].scenarios(args.seeds, seed=args.scenario_seed, action_seed=args.action_seed,
