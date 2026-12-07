@@ -1,6 +1,6 @@
 """A candidate policy with public actor inputs and optional privileged values."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 
 import torch
@@ -25,11 +25,15 @@ class ActorCriticOutput:
     logits: Tensor
     value: Tensor
     future_value: Tensor | None = None
+    value_logits: Tensor | None = field(default=None, kw_only=True, repr=False)
 
     def distribution(self) -> Categorical:
         if not torch.isfinite(self.logits).any(dim=-1).all():
             raise ValueError("Each policy row must have at least one finite legal logit")
         return Categorical(logits=self.logits)
+
+
+ModelOutput = ActorCriticOutput
 
 
 class EntityActorCritic(nn.Module):

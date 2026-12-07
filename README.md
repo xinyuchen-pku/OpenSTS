@@ -26,7 +26,7 @@ OpenSTS is an MIT-licensed Python platform for simulation, search, and reproduci
 | `opensts.bench`, `opensts.viz` | Benchmark suites, paired statistics, and telemetry stored as one JSON event per line |
 | `opensts.models`, learner modules in `opensts.algos` | Policy and value models and experimental learner code |
 
-See the [architecture guide](docs/architecture.md) for the host protocol and observation format.
+See the [architecture guide](docs/architecture.md) for the host protocol and observation format. The [algorithm and training framework taxonomy](docs/algorithm-taxonomy.md) describes the five architecture axes and evaluation tracks.
 
 ## Installation
 

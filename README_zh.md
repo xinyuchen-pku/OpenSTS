@@ -26,7 +26,7 @@ OpenSTS 是一个采用 MIT 许可证的 Python 平台，用于牌组构筑类 R
 | `opensts.bench`、`opensts.viz` | 基准测试套件、配对统计，以及每行一个 JSON 事件的运行记录 |
 | `opensts.models`、`opensts.algos` 中的训练模块 | 策略模型、价值模型及实验性训练代码 |
 
-主机通信协议和观测数据格式见[架构指南](docs/architecture.md)。
+主机通信协议和观测数据格式见[架构指南](docs/architecture.md)。五个架构维度与评测规则见[算法与训练框架分类](docs/algorithm-taxonomy.md)。
 
 ## 安装
 
