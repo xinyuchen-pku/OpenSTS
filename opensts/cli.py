@@ -26,6 +26,7 @@ from .env.protocol import decode_observation, encode_observation
 from .env.types import SeedConfig
 from .models.entity_net import EntityActorCritic, EntityNetConfig
 from .viz.telemetry import TelemetryWriter, inspect_run
+from .trainers.sts2_cli import add_sts2_commands, dispatch_sts2
 
 _ACTORS = 8
 _UNROLL = 32
@@ -232,9 +233,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     profile.add_argument("--steps", type=int, default=2000)
     profile.add_argument("--pipeline", choices=("env", "search", "all"),
                          help="profile the environment, search, or both accelerated pipelines")
+    add_sts2_commands(commands)
     args = parser.parse_args(argv)
     try:
-        if args.command == "train":
+        if args.command in ("train-sts2", "collect-sts2", "profile-sts2"):
+            dispatch_sts2(args)
+        elif args.command == "train":
             print(train_sandbox(args.tier, args.steps, args.out, algo=args.algo, optimizer=args.optimizer, seed=args.seed))
         elif args.command == "inspect":
             print(inspect_run(args.run_dir))

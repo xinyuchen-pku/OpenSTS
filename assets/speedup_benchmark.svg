@@ -1,0 +1,86 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="1120" height="440" viewBox="0 0 1120 440" role="img" aria-labelledby="title description">
+  <title id="title">OpenSTS Performance Breakthrough</title>
+  <desc id="description">End-to-end simulation, transport, and GPU training speedups with bit-exact parity. Parity check reported zero mismatches across 3,001 comparisons with the stock host.</desc>
+  <defs>
+    <style type="text/css">
+      text { font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; }
+      .mono { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; }
+    </style>
+  </defs>
+  <rect x="0.5" y="0.5" width="1119" height="439" fill="#F7F8FA" rx="18" stroke="#E2E8F0" />
+  <defs>
+    <linearGradient id="engine-bar" x1="0%" x2="100%" y1="0%" y2="0%">
+      <stop offset="0%" stop-color="#2563EB" />
+      <stop offset="100%" stop-color="#059669" />
+    </linearGradient>
+  </defs>
+  <text x="28" y="43" fill="#0F172A" font-size="26" font-weight="750" text-anchor="start" letter-spacing="-.45">OpenSTS Performance Breakthrough</text>
+  <text x="29" y="67" fill="#475569" font-size="15" font-weight="500" text-anchor="start">End-to-end simulation, transport, and GPU training speedups with bit-exact parity</text>
+  <rect x="24" y="91" width="346" height="327" fill="#EDF0F3" rx="12" />
+  <rect x="24" y="89" width="346" height="327" fill="#FFFFFF" rx="12" stroke="#E2E8F0" />
+  <rect x="386" y="91" width="346" height="327" fill="#EDF0F3" rx="12" />
+  <rect x="386" y="89" width="346" height="327" fill="#FFFFFF" rx="12" stroke="#E2E8F0" />
+  <rect x="748" y="91" width="348" height="327" fill="#EDF0F3" rx="12" />
+  <rect x="748" y="89" width="348" height="327" fill="#FFFFFF" rx="12" stroke="#E2E8F0" />
+  <text x="40" y="119" fill="#0F172A" font-size="18" font-weight="720" text-anchor="start">Single-Core Engine Simulation</text>
+  <text x="40" y="140" fill="#64748B" font-size="12" font-weight="600" text-anchor="start" class="mono">steps/s</text>
+  <text x="40" y="168" fill="#0F172A" font-size="14" font-weight="630" text-anchor="start">Legacy Baseline</text>
+  <text x="354" y="168" fill="#475569" font-size="13" font-weight="700" text-anchor="end" class="mono">102 sps</text>
+  <rect x="40" y="177" width="314" height="9" fill="#F1F5F9" rx="4.5" />
+  <rect x="40" y="177" width="22.46" height="9" fill="#CBD5E1" rx="4.5" />
+  <rect x="40" y="194" width="48" height="21" fill="#F1F5F9" rx="10.5" stroke="#E2E8F0" />
+  <text x="64.0" y="208.58" fill="#475569" font-size="12" font-weight="650" text-anchor="middle">1.0×</text>
+  <text x="40" y="230" fill="#0F172A" font-size="14" font-weight="630" text-anchor="start">Stock Compact Host</text>
+  <text x="354" y="230" fill="#1D4ED8" font-size="13" font-weight="700" text-anchor="end" class="mono">392 sps</text>
+  <rect x="40" y="239" width="314" height="9" fill="#F1F5F9" rx="4.5" />
+  <rect x="40" y="239" width="86.317" height="9" fill="#93C5FD" rx="4.5" />
+  <rect x="40" y="256" width="48" height="21" fill="#EFF6FF" rx="10.5" stroke="#BFDBFE" />
+  <text x="64.0" y="270.58" fill="#1D4ED8" font-size="12" font-weight="650" text-anchor="middle">3.8×</text>
+  <text x="40" y="292" fill="#0F172A" font-size="14" font-weight="630" text-anchor="start">OpenSTS Accelerated</text>
+  <text x="354" y="292" fill="#047857" font-size="13" font-weight="700" text-anchor="end" class="mono">1,284–1,426 sps</text>
+  <rect x="40" y="301" width="314" height="9" fill="#F1F5F9" rx="4.5" />
+  <rect x="40" y="301" width="314" height="9" fill="url(#engine-bar)" rx="4.5" />
+  <rect x="40" y="318" width="206" height="21" fill="#ECFDF5" rx="10.5" stroke="#A7F3D0" />
+  <text x="143.0" y="332.58" fill="#047857" font-size="12" font-weight="650" text-anchor="middle">3.3× vs Stock · 13.9× vs Legacy</text>
+  <line x1="40" y1="353.5" x2="354" y2="353.5" stroke="#EEF2F6" stroke-width="1" />
+  <rect x="40" y="369" width="314" height="29" fill="#ECFDF5" rx="14.5" stroke="#A7F3D0" />
+  <text x="197.0" y="387.92" fill="#047857" font-size="13" font-weight="650" text-anchor="middle">✓ 0 / 3,001 Bit-Exact Parity vs Stock</text>
+  <text x="402" y="119" fill="#0F172A" font-size="18" font-weight="720" text-anchor="start">End-to-End GPU Training</text>
+  <text x="402" y="140" fill="#64748B" font-size="12" font-weight="600" text-anchor="start" class="mono">steps/s per GPU</text>
+  <text x="402" y="168" fill="#0F172A" font-size="14" font-weight="630" text-anchor="start">Legacy Async RL Baseline</text>
+  <text x="716" y="168" fill="#475569" font-size="13" font-weight="700" text-anchor="end" class="mono">751 sps/GPU</text>
+  <rect x="402" y="177" width="314" height="9" fill="#F1F5F9" rx="4.5" />
+  <rect x="402" y="177" width="40.05" height="9" fill="#CBD5E1" rx="4.5" />
+  <rect x="402" y="194" width="48" height="21" fill="#F1F5F9" rx="10.5" stroke="#E2E8F0" />
+  <text x="426.0" y="208.58" fill="#475569" font-size="12" font-weight="650" text-anchor="middle">1.0×</text>
+  <text x="402" y="230" fill="#0F172A" font-size="14" font-weight="630" text-anchor="start">OpenSTS Fast-DDP (128×32)</text>
+  <text x="716" y="230" fill="#1D4ED8" font-size="13" font-weight="700" text-anchor="end" class="mono">4,774 sps/GPU</text>
+  <rect x="402" y="239" width="314" height="9" fill="#F1F5F9" rx="4.5" />
+  <rect x="402" y="239" width="254.592" height="9" fill="#2563EB" rx="4.5" />
+  <rect x="402" y="256" width="48" height="21" fill="#EFF6FF" rx="10.5" stroke="#BFDBFE" />
+  <text x="426.0" y="270.58" fill="#1D4ED8" font-size="12" font-weight="650" text-anchor="middle">6.4×</text>
+  <text x="402" y="292" fill="#0F172A" font-size="14" font-weight="630" text-anchor="start">OpenSTS Fast-DDP (96×32)</text>
+  <text x="716" y="292" fill="#047857" font-size="13" font-weight="700" text-anchor="end" class="mono">5,888 sps/GPU</text>
+  <rect x="402" y="301" width="314" height="9" fill="#F1F5F9" rx="4.5" />
+  <rect x="402" y="301" width="314" height="9" fill="#059669" rx="4.5" />
+  <rect x="402" y="318" width="48" height="21" fill="#ECFDF5" rx="10.5" stroke="#A7F3D0" />
+  <text x="426.0" y="332.58" fill="#047857" font-size="12" font-weight="650" text-anchor="middle">7.8×</text>
+  <line x1="402" y1="353.5" x2="716" y2="353.5" stroke="#EEF2F6" stroke-width="1" />
+  <rect x="402" y="363" width="314" height="43" fill="#F1F5F9" rx="10" stroke="#E2E8F0" />
+  <text x="559" y="380" fill="#475569" font-size="12" font-weight="650" text-anchor="middle">4×96GB Workstation GPUs</text>
+  <text x="559" y="396" fill="#475569" font-size="12" font-weight="550" text-anchor="middle">Full-Graph Compile + CUDA Graph</text>
+  <text x="764" y="119" fill="#0F172A" font-size="18" font-weight="720" text-anchor="start">Kernel &amp; Memory Efficiency</text>
+  <rect x="764" y="135" width="316" height="82" fill="#F5F3FF" rx="9" stroke="#DDD6FE" />
+  <text x="777" y="162" fill="#7C3AED" font-size="23" font-weight="735" text-anchor="start" letter-spacing="-.3">-9% to -20%</text>
+  <text x="778" y="182" fill="#0F172A" font-size="14" font-weight="700" text-anchor="start">PPO Step Wall Time</text>
+  <text x="778" y="200" fill="#475569" font-size="12" font-weight="500" text-anchor="start">native32 SDPA + torch.compile (fullgraph)</text>
+  <rect x="764" y="224" width="316" height="82" fill="#EFF6FF" rx="9" stroke="#BFDBFE" />
+  <text x="777" y="251" fill="#2563EB" font-size="23" font-weight="735" text-anchor="start" letter-spacing="-.3">-5.5 to -8.2 GB</text>
+  <text x="778" y="271" fill="#0F172A" font-size="14" font-weight="700" text-anchor="start">Peak VRAM Saved / GPU</text>
+  <text x="778" y="289" fill="#475569" font-size="12" font-weight="500" text-anchor="start">BF16 attention + static tensor shapes</text>
+  <rect x="764" y="313" width="316" height="82" fill="#ECFDF5" rx="9" stroke="#A7F3D0" />
+  <text x="777" y="340" fill="#059669" font-size="23" font-weight="735" text-anchor="start" letter-spacing="-.3">100% Hidden</text>
+  <text x="778" y="360" fill="#0F172A" font-size="14" font-weight="700" text-anchor="start">PPO Overlap Efficiency</text>
+  <text x="778" y="378" fill="#475569" font-size="12" font-weight="500" text-anchor="start">Double-buffered POSIX SHM + priority -1 inference</text>
+</svg>

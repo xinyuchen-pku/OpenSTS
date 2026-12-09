@@ -1,0 +1,108 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="1120" height="430" viewBox="0 0 1120 430" role="img" aria-labelledby="title description">
+  <title id="title">OpenSTS Live A/B Training Curves</title>
+  <desc id="description">Greedy evaluation of exponential-moving-average policy weights on 48 seeds. 52 evaluations for Arm A and 52 for Arm B, through 176,504,832 training steps. Floor peaks: 595/16 and 953/24 floors. Act 3 peaks: 24/48 and 29/48 seeds. Difference in peak Act 3 rates: 125/12 percentage points. Faint lines show recorded values and solid lines smooth them exponentially with alpha 0.35.</desc>
+  <defs>
+    <style type="text/css">
+      text { font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; }
+      .mono { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; }
+    </style>
+  </defs>
+  <rect x="0.5" y="0.5" width="1119" height="429" fill="#F7F8FA" rx="18" stroke="#E2E8F0" />
+  <text x="28" y="43" fill="#0F172A" font-size="26" font-weight="750" text-anchor="start" letter-spacing="-.45">OpenSTS Live A/B Training Curves</text>
+  <text x="1090" y="42" fill="#475569" font-size="13" font-weight="620" text-anchor="end" class="mono">176.5M evaluated steps</text>
+  <rect x="28" y="54" width="324" height="28" fill="#EFF6FF" rx="14.0" stroke="#BFDBFE" />
+  <text x="190.0" y="72.42" fill="#1D4ED8" font-size="13" font-weight="650" text-anchor="middle">Arm A: Faithful Baseline (--reproduction)</text>
+  <rect x="364" y="54" width="338" height="28" fill="#ECFDF5" rx="14.0" stroke="#A7F3D0" />
+  <text x="533.0" y="72.42" fill="#047857" font-size="13" font-weight="650" text-anchor="middle">Arm B: Increment 1 (+ Failure-Restart)</text>
+  <line x1="770" y1="68" x2="792" y2="68" stroke="#475569" stroke-width="1.5" opacity=".22" stroke-linecap="round" />
+  <text x="800" y="72" fill="#475569" font-size="12" font-weight="600" text-anchor="start">Recorded</text>
+  <line x1="877" y1="68" x2="899" y2="68" stroke="#475569" stroke-width="2.6" stroke-linecap="round" />
+  <text x="907" y="72" fill="#475569" font-size="12" font-weight="600" text-anchor="start">Smoothed (EMA α = 0.35)</text>
+  <rect x="24" y="100" width="528" height="280" fill="#EDF0F3" rx="12" />
+  <rect x="24" y="98" width="528" height="280" fill="#FFFFFF" rx="12" stroke="#E2E8F0" />
+  <text x="40" y="127" fill="#0F172A" font-size="18" font-weight="720" text-anchor="start" letter-spacing="-.2">48-Seed EMA Eval · Mean Floor Reached</text>
+  <g>
+    <title>Arm A recorded peak: 595/16 floors at 173,064,192 training steps</title>
+  <rect x="40" y="139" width="136" height="25" fill="#EFF6FF" rx="12.5" stroke="#BFDBFE" />
+  <text x="108.0" y="155.92" fill="#1D4ED8" font-size="13" font-weight="650" text-anchor="middle">A peak · 37.19</text>
+  </g>
+  <g>
+    <title>Arm B recorded peak: 953/24 floors at 173,064,192 training steps</title>
+  <rect x="188" y="139" width="136" height="25" fill="#ECFDF5" rx="12.5" stroke="#A7F3D0" />
+  <text x="256.0" y="155.92" fill="#047857" font-size="13" font-weight="650" text-anchor="middle">B peak · 39.71</text>
+  </g>
+  <text x="532" y="156" fill="#475569" font-size="12" font-weight="550" text-anchor="end">Peaks at 173.06M steps</text>
+  <line x1="73" y1="327.0" x2="528" y2="327.0" stroke="#E2E8F0" stroke-width="1" />
+  <text x="64" y="331.0" fill="#64748B" font-size="12" font-weight="500" text-anchor="end" class="mono">0</text>
+  <line x1="73" y1="293.82" x2="528" y2="293.82" stroke="#E2E8F0" stroke-width="1" />
+  <text x="64" y="297.82" fill="#64748B" font-size="12" font-weight="500" text-anchor="end" class="mono">10</text>
+  <line x1="73" y1="260.64" x2="528" y2="260.64" stroke="#E2E8F0" stroke-width="1" />
+  <text x="64" y="264.64" fill="#64748B" font-size="12" font-weight="500" text-anchor="end" class="mono">20</text>
+  <line x1="73" y1="227.45" x2="528" y2="227.45" stroke="#E2E8F0" stroke-width="1" />
+  <text x="64" y="231.45" fill="#64748B" font-size="12" font-weight="500" text-anchor="end" class="mono">30</text>
+  <line x1="73" y1="194.27" x2="528" y2="194.27" stroke="#E2E8F0" stroke-width="1" />
+  <text x="64" y="198.27" fill="#64748B" font-size="12" font-weight="500" text-anchor="end" class="mono">40</text>
+  <line x1="73.0" y1="181" x2="73.0" y2="327" stroke="#E2E8F0" stroke-width="1" />
+  <text x="73.0" y="347" fill="#64748B" font-size="12" font-weight="500" text-anchor="middle" class="mono">0M</text>
+  <line x1="148.83" y1="181" x2="148.83" y2="327" stroke="#EEF2F6" stroke-width="1" />
+  <text x="148.83" y="347" fill="#64748B" font-size="12" font-weight="500" text-anchor="middle" class="mono">30M</text>
+  <line x1="224.67" y1="181" x2="224.67" y2="327" stroke="#EEF2F6" stroke-width="1" />
+  <text x="224.67" y="347" fill="#64748B" font-size="12" font-weight="500" text-anchor="middle" class="mono">60M</text>
+  <line x1="300.5" y1="181" x2="300.5" y2="327" stroke="#EEF2F6" stroke-width="1" />
+  <text x="300.5" y="347" fill="#64748B" font-size="12" font-weight="500" text-anchor="middle" class="mono">90M</text>
+  <line x1="376.33" y1="181" x2="376.33" y2="327" stroke="#EEF2F6" stroke-width="1" />
+  <text x="376.33" y="347" fill="#64748B" font-size="12" font-weight="500" text-anchor="middle" class="mono">120M</text>
+  <line x1="452.17" y1="181" x2="452.17" y2="327" stroke="#EEF2F6" stroke-width="1" />
+  <text x="452.17" y="347" fill="#64748B" font-size="12" font-weight="500" text-anchor="middle" class="mono">150M</text>
+  <line x1="528.0" y1="181" x2="528.0" y2="327" stroke="#EEF2F6" stroke-width="1" />
+  <text x="528.0" y="347" fill="#64748B" font-size="12" font-weight="500" text-anchor="middle" class="mono">180M</text>
+  <path d="M76.479,315.248 L85.176,302.114 L93.873,297.136 L102.570,290.915 L111.268,277.573 L119.965,270.384 L127.792,260.636 L136.489,257.387 L145.187,266.720 L153.884,264.024 L162.581,254.277 L171.278,259.046 L179.975,254.277 L188.672,253.378 L197.370,248.193 L206.067,243.492 L214.764,248.193 L223.461,250.820 L232.158,247.917 L240.855,246.534 L249.553,243.492 L258.250,238.377 L266.947,241.695 L275.644,240.243 L284.341,238.170 L293.038,236.994 L301.736,237.409 L310.433,229.943 L319.130,230.427 L327.827,224.275 L336.524,230.220 L345.222,229.943 L353.919,221.786 L362.616,222.892 L371.313,228.422 L380.010,225.726 L388.707,226.141 L397.405,219.920 L406.102,218.883 L414.799,222.477 L423.496,217.016 L432.193,221.924 L440.890,215.150 L449.588,215.979 L458.285,209.550 L466.982,212.730 L475.679,214.458 L484.376,215.357 L493.073,210.311 L501.771,211.970 L510.468,203.605 L519.165,208.098" fill="none" stroke="#2563EB" stroke-width="1.7" opacity=".22" stroke-linejoin="round" stroke-linecap="round" id="floor_mean-a-raw" />
+  <path d="M76.479,316.285 L85.176,298.657 L93.873,295.477 L101.701,293.058 L109.528,288.772 L117.356,286.698 L125.183,274.946 L133.010,273.978 L141.708,265.890 L150.405,267.757 L159.102,266.236 L167.799,264.991 L176.496,262.157 L185.194,257.871 L193.891,256.627 L202.588,255.313 L211.285,253.447 L220.852,248.055 L229.549,242.248 L238.246,243.285 L247.813,243.492 L256.510,240.174 L265.208,238.999 L273.905,237.409 L282.602,234.990 L291.299,226.763 L299.996,223.583 L308.693,223.514 L317.391,226.902 L326.088,227.800 L334.785,222.062 L343.482,219.643 L352.179,217.016 L360.876,221.786 L369.574,213.007 L378.271,210.725 L386.968,211.693 L395.665,214.113 L404.362,212.108 L413.059,209.619 L421.757,215.288 L430.454,209.343 L439.151,215.357 L447.848,203.743 L456.545,203.951 L465.243,201.186 L473.940,203.536 L482.637,202.361 L492.204,203.329 L501.771,201.739 L510.468,195.241 L519.165,200.287" fill="none" stroke="#059669" stroke-width="1.7" opacity=".22" stroke-linejoin="round" stroke-linecap="round" id="floor_mean-b-raw" />
+  <path d="M76.479,315.248 L85.176,310.651 L93.873,305.921 L102.570,300.669 L111.268,292.585 L119.965,284.815 L127.792,276.352 L136.489,269.715 L145.187,268.666 L153.884,267.041 L162.581,262.574 L171.278,261.339 L179.975,258.867 L188.672,256.946 L197.370,253.882 L206.067,250.246 L214.764,249.527 L223.461,249.980 L232.158,249.258 L240.855,248.304 L249.553,246.620 L258.250,243.735 L266.947,243.021 L275.644,242.049 L284.341,240.691 L293.038,239.397 L301.736,238.701 L310.433,235.636 L319.130,233.813 L327.827,230.474 L336.524,230.385 L345.222,230.231 L353.919,227.275 L362.616,225.741 L371.313,226.679 L380.010,226.346 L388.707,226.274 L397.405,224.050 L406.102,222.241 L414.799,222.324 L423.496,220.466 L432.193,220.977 L440.890,218.937 L449.588,217.902 L458.285,214.979 L466.982,214.192 L475.679,214.285 L484.376,214.660 L493.073,213.138 L501.771,212.729 L510.468,209.536 L519.165,209.033" fill="none" stroke="#2563EB" stroke-width="2.6" opacity="1" stroke-linejoin="round" stroke-linecap="round" id="floor_mean-a-ema" />
+  <path d="M76.479,316.285 L85.176,310.115 L93.873,304.992 L101.701,300.815 L109.528,296.600 L117.356,293.134 L125.183,286.768 L133.010,282.292 L141.708,276.551 L150.405,273.473 L159.102,270.940 L167.799,268.858 L176.496,266.513 L185.194,263.488 L193.891,261.087 L202.588,259.066 L211.285,257.099 L220.852,253.934 L229.549,249.844 L238.246,247.548 L247.813,246.129 L256.510,244.045 L265.208,242.279 L273.905,240.574 L282.602,238.620 L291.299,234.470 L299.996,230.660 L308.693,228.159 L317.391,227.719 L326.088,227.747 L334.785,225.758 L343.482,223.617 L352.179,221.307 L360.876,221.475 L369.574,218.511 L378.271,215.786 L386.968,214.353 L395.665,214.269 L404.362,213.513 L413.059,212.150 L421.757,213.248 L430.454,211.881 L439.151,213.098 L447.848,209.824 L456.545,207.768 L465.243,205.464 L473.940,204.789 L482.637,203.939 L492.204,203.726 L501.771,203.030 L510.468,200.304 L519.165,200.298" fill="none" stroke="#059669" stroke-width="2.6" opacity="1" stroke-linejoin="round" stroke-linecap="round" id="floor_mean-b-ema" />
+  <text x="300.5" y="366" fill="#475569" font-size="12" font-weight="600" text-anchor="middle">Training steps</text>
+  <rect x="568" y="100" width="528" height="280" fill="#EDF0F3" rx="12" />
+  <rect x="568" y="98" width="528" height="280" fill="#FFFFFF" rx="12" stroke="#E2E8F0" />
+  <text x="584" y="127" fill="#0F172A" font-size="18" font-weight="720" text-anchor="start" letter-spacing="-.2">48-Seed EMA Eval · Act 3 Reach Rate (%)</text>
+  <g>
+    <title>Arm A recorded peak: 50 percent at 173,064,192 training steps</title>
+  <rect x="584" y="139" width="136" height="25" fill="#EFF6FF" rx="12.5" stroke="#BFDBFE" />
+  <text x="652.0" y="155.92" fill="#1D4ED8" font-size="13" font-weight="650" text-anchor="middle">A peak · 50.0%</text>
+  </g>
+  <g>
+    <title>Arm B recorded peak: 725/12 percent at 173,064,192 training steps</title>
+  <rect x="732" y="139" width="136" height="25" fill="#ECFDF5" rx="12.5" stroke="#A7F3D0" />
+  <text x="800.0" y="155.92" fill="#047857" font-size="13" font-weight="650" text-anchor="middle">B peak · 60.4%</text>
+  </g>
+  <rect x="914" y="139" width="162" height="25" fill="#ECFDF5" rx="12.5" stroke="#A7F3D0" />
+  <text x="995.0" y="155.92" fill="#047857" font-size="13" font-weight="650" text-anchor="middle">+10.4 pp</text>
+  <line x1="617" y1="327.0" x2="1072" y2="327.0" stroke="#E2E8F0" stroke-width="1" />
+  <text x="608" y="331.0" fill="#64748B" font-size="12" font-weight="500" text-anchor="end" class="mono">0</text>
+  <line x1="617" y1="284.06" x2="1072" y2="284.06" stroke="#E2E8F0" stroke-width="1" />
+  <text x="608" y="288.06" fill="#64748B" font-size="12" font-weight="500" text-anchor="end" class="mono">20</text>
+  <line x1="617" y1="241.12" x2="1072" y2="241.12" stroke="#E2E8F0" stroke-width="1" />
+  <text x="608" y="245.12" fill="#64748B" font-size="12" font-weight="500" text-anchor="end" class="mono">40</text>
+  <line x1="617" y1="198.18" x2="1072" y2="198.18" stroke="#E2E8F0" stroke-width="1" />
+  <text x="608" y="202.18" fill="#64748B" font-size="12" font-weight="500" text-anchor="end" class="mono">60</text>
+  <line x1="617.0" y1="181" x2="617.0" y2="327" stroke="#E2E8F0" stroke-width="1" />
+  <text x="617.0" y="347" fill="#64748B" font-size="12" font-weight="500" text-anchor="middle" class="mono">0M</text>
+  <line x1="692.83" y1="181" x2="692.83" y2="327" stroke="#EEF2F6" stroke-width="1" />
+  <text x="692.83" y="347" fill="#64748B" font-size="12" font-weight="500" text-anchor="middle" class="mono">30M</text>
+  <line x1="768.67" y1="181" x2="768.67" y2="327" stroke="#EEF2F6" stroke-width="1" />
+  <text x="768.67" y="347" fill="#64748B" font-size="12" font-weight="500" text-anchor="middle" class="mono">60M</text>
+  <line x1="844.5" y1="181" x2="844.5" y2="327" stroke="#EEF2F6" stroke-width="1" />
+  <text x="844.5" y="347" fill="#64748B" font-size="12" font-weight="500" text-anchor="middle" class="mono">90M</text>
+  <line x1="920.33" y1="181" x2="920.33" y2="327" stroke="#EEF2F6" stroke-width="1" />
+  <text x="920.33" y="347" fill="#64748B" font-size="12" font-weight="500" text-anchor="middle" class="mono">120M</text>
+  <line x1="996.17" y1="181" x2="996.17" y2="327" stroke="#EEF2F6" stroke-width="1" />
+  <text x="996.17" y="347" fill="#64748B" font-size="12" font-weight="500" text-anchor="middle" class="mono">150M</text>
+  <line x1="1072.0" y1="181" x2="1072.0" y2="327" stroke="#EEF2F6" stroke-width="1" />
+  <text x="1072.0" y="347" fill="#64748B" font-size="12" font-weight="500" text-anchor="middle" class="mono">180M</text>
+  <path d="M620.479,327.000 L629.176,327.000 L637.873,327.000 L646.570,327.000 L655.268,327.000 L663.965,327.000 L671.792,318.054 L680.489,318.054 L689.187,322.527 L697.884,327.000 L706.581,318.054 L715.278,327.000 L723.975,322.527 L732.672,318.054 L741.370,309.108 L750.067,304.635 L758.764,313.581 L767.461,318.054 L776.158,318.054 L784.855,300.162 L793.553,309.108 L802.250,300.162 L810.947,313.581 L819.644,309.108 L828.341,309.108 L837.038,295.689 L845.736,300.162 L854.433,286.743 L863.130,286.743 L871.827,268.850 L880.524,277.797 L889.222,286.743 L897.919,268.850 L906.616,264.377 L915.313,286.743 L924.010,264.377 L932.707,277.797 L941.405,259.904 L950.102,264.377 L958.799,268.850 L967.496,250.958 L976.193,268.850 L984.890,246.485 L993.588,259.904 L1002.285,237.539 L1010.982,255.431 L1019.679,255.431 L1028.376,250.958 L1037.073,237.539 L1045.771,242.012 L1054.468,219.647 L1063.165,233.066" fill="none" stroke="#2563EB" stroke-width="1.7" opacity=".22" stroke-linejoin="round" stroke-linecap="round" id="reach_act3-a-raw" />
+  <path d="M620.479,327.000 L629.176,327.000 L637.873,327.000 L645.701,327.000 L653.528,327.000 L661.356,327.000 L669.183,327.000 L677.010,327.000 L685.708,327.000 L694.405,322.527 L703.102,322.527 L711.799,327.000 L720.496,322.527 L729.194,318.054 L737.891,318.054 L746.588,322.527 L755.285,322.527 L764.852,313.581 L773.549,300.162 L782.246,304.635 L791.813,313.581 L800.510,304.635 L809.208,309.108 L817.905,309.108 L826.602,295.689 L835.299,282.270 L843.996,282.270 L852.693,282.270 L861.391,273.324 L870.088,282.270 L878.785,268.850 L887.482,268.850 L896.179,264.377 L904.876,264.377 L913.574,255.431 L922.271,242.012 L930.968,242.012 L939.665,242.012 L948.362,264.377 L957.059,250.958 L965.757,250.958 L974.454,246.485 L983.151,242.012 L991.848,210.701 L1000.545,215.174 L1009.243,219.647 L1017.940,224.120 L1026.637,219.647 L1036.204,233.066 L1045.771,219.647 L1054.468,197.282 L1063.165,210.701" fill="none" stroke="#059669" stroke-width="1.7" opacity=".22" stroke-linejoin="round" stroke-linecap="round" id="reach_act3-b-raw" />
+  <path d="M620.479,327.000 L629.176,327.000 L637.873,327.000 L646.570,327.000 L655.268,327.000 L663.965,327.000 L671.792,323.869 L680.489,321.834 L689.187,322.076 L697.884,323.800 L706.581,321.789 L715.278,323.613 L723.975,323.233 L732.672,321.420 L741.370,317.111 L750.067,312.744 L758.764,313.037 L767.461,314.793 L776.158,315.934 L784.855,310.414 L793.553,309.957 L802.250,306.529 L810.947,308.997 L819.644,309.036 L828.341,309.061 L837.038,304.381 L845.736,302.904 L854.433,297.248 L863.130,293.571 L871.827,284.919 L880.524,282.426 L889.222,283.937 L897.919,278.657 L906.616,273.659 L915.313,278.238 L924.010,273.387 L932.707,274.930 L941.405,269.671 L950.102,267.818 L958.799,268.180 L967.496,262.152 L976.193,264.497 L984.890,258.193 L993.588,258.792 L1002.285,251.353 L1010.982,252.781 L1019.679,253.708 L1028.376,252.746 L1037.073,247.424 L1045.771,245.530 L1054.468,236.471 L1063.165,235.279" fill="none" stroke="#2563EB" stroke-width="2.6" opacity="1" stroke-linejoin="round" stroke-linecap="round" id="reach_act3-a-ema" />
+  <path d="M620.479,327.000 L629.176,327.000 L637.873,327.000 L645.701,327.000 L653.528,327.000 L661.356,327.000 L669.183,327.000 L677.010,327.000 L685.708,327.000 L694.405,325.434 L703.102,324.417 L711.799,325.321 L720.496,324.343 L729.194,322.142 L737.891,320.711 L746.588,321.347 L755.285,321.760 L764.852,318.897 L773.549,312.340 L782.246,309.643 L791.813,311.021 L800.510,308.786 L809.208,308.899 L817.905,308.972 L826.602,304.323 L835.299,296.604 L843.996,291.587 L852.693,288.326 L861.391,283.075 L870.088,282.793 L878.785,277.913 L887.482,274.741 L896.179,271.114 L904.876,268.756 L913.574,264.092 L922.271,256.364 L930.968,251.341 L939.665,248.076 L948.362,253.782 L957.059,252.793 L965.757,252.151 L974.454,250.168 L983.151,247.314 L991.848,234.499 L1000.545,227.735 L1009.243,224.904 L1017.940,224.630 L1026.637,222.886 L1036.204,226.449 L1045.771,224.068 L1054.468,214.693 L1063.165,213.296" fill="none" stroke="#059669" stroke-width="2.6" opacity="1" stroke-linejoin="round" stroke-linecap="round" id="reach_act3-b-ema" />
+  <text x="844.5" y="366" fill="#475569" font-size="12" font-weight="600" text-anchor="middle">Training steps</text>
+  <text x="28" y="407" fill="#475569" font-size="13" font-weight="550" text-anchor="start">Live 48-seed greedy EMA evaluation · Interactive monitor: https://rl.opensts-live.workers.dev</text>
+</svg>

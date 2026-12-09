@@ -13,9 +13,7 @@ from opensts.viz.telemetry import TelemetryWriter, inspect_run, read_events
 
 @pytest.fixture(scope="module")
 def training_runs():
-    runs = Path(__file__).resolve().parent.parent / "runs"
-    runs.mkdir(exist_ok=True)
-    return Path(mkdtemp(prefix="pytest-training-", dir=runs))
+    return Path(mkdtemp(prefix="opensts-pytest-training-"))
 
 
 def test_cli_training_eval_and_checkpoint_retention(training_runs, capsys):

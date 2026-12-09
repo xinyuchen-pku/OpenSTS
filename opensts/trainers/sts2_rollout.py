@@ -1,0 +1,922 @@
+"""Vectorized STS2 collection shared by local actors and the TCP collector."""
+
+from collections import deque
+from dataclasses import dataclass, field, fields, replace
+from math import isfinite
+import signal
+from time import monotonic
+
+import numpy as np
+import torch
+
+from ..env.backends.sts2_csharp import STS2LaneError, STS2PipelinedVecEnv
+from ..env.backends.sts2_protocol import STS2HostError
+from ..env.shm_ring import OBS_FIELDS, ROLLOUT_TOKEN, RolloutShmRing, pack_observation
+from .sts2_curriculum import CombatCurriculum, CurriculumConfig, GameCatalog, SnapshotPools
+
+COLLECT, STOP = 1, 2
+INFER = 2**32 - 1
+RECOVER = INFER - 1
+MAX_CONSECUTIVE_LANE_FAILURES = 16
+MODE_COMBAT, MODE_RUN = 0, 1
+# Compact protocol enum values.
+USE_POTION, DISCARD_POTION, MAP = 3, 4, 11
+CREATURE, POTION, COMBAT_STAT, ALLY, ENEMY = 2, 6, 15, 1, 2
+ROOM_IDS = {"Monster": 1, "Elite": 2, "Boss": 3}
+
+
+@dataclass(frozen=True, slots=True)
+class ActorSettings:
+    envs: int
+    seed: int
+    action_seed: int
+    failure_fraction: float
+    pool_size: int
+    boss_loss_power: float
+    max_episode_steps: int
+    timeout: float
+    async_collect: bool = True
+    gamma: float = 0.99
+    gae_lambda: float = 0.95
+    shaped_rewards: bool = False
+    catalog_path: str | None = None
+    run_fraction: float = 1.0
+    boss_fraction: float = 0.2
+    act1_fraction: float = 0.08
+    act2_fraction: float = 0.47
+    act3_fraction: float = 0.10
+    mix_fraction: float = 0.15
+    act1_elite_share: float = 0.5
+    act2_elite_share: float = 0.574
+    act3_elite_share: float = 0.4
+    mix_elite_share: float = 0.4
+    boss_act_probs: tuple[float, float, float] = (0.3, 0.45, 0.25)
+    boss_real_share: float = 0.75
+    act_start_pool: int = 200
+    snapshot_pool: int = 256
+    run_start_probs: tuple[float, float, float] = (1.0, 0.0, 0.0)
+    probe_prob: float = 0.2
+    probe_share: float = 0.3
+    second_boss_share: float = 0.0
+    boss_chain_share: float = 1.0
+    failure_restart_frac: float = 0.0
+    failure_pool_size: int = 512
+    progress_init: float = 0.0
+    progress_step: float = 0.02
+    progress_up_winrate: float = 0.75
+    progress_down_winrate: float = 0.45
+    win_reward: float = 1.0
+    lose_reward: float = -1.0
+    hp_coef: float = 1.0
+    hp_concavity: float = 0.5
+    potion_coef: float = 0.05
+    potion_discard_penalty: float = 0.1
+    floor_reward: float = 0.02
+    act1_boss_reward: float = 0.5
+    act2_boss_reward: float = 0.5
+    act3_boss_reward: float = 1.5
+    act3_boss2_reward: float = 2.0
+    victory_reward: float = 2.0
+    boss_win_bonus: float = 0.5
+    boss_dmg_coef: float = 0.5
+    loop_cut: bool = True
+    stall_turns: int = 6
+    max_steps_combat: int = 600
+    future_horizon: int = 8
+    run_hp_shaping: float = 0.0
+    potion_free: tuple[str, ...] = ("POTION_SHAPED_ROCK",)
+
+
+def _room(spec):
+    if not spec:
+        return 0
+    room = ROOM_IDS.get(spec.get("room"))
+    if room is not None:
+        return room
+    encounter = str(spec.get("encounter", "")).lower()
+    if spec.get("slot") == "boss" or encounter == "boss":
+        return 3
+    if encounter == "elite":
+        return 2
+    return 1 if encounter in ("weak", "regular") else 0
+
+
+def _enemy_hp(frame):
+    """Starting enemies, including the HP of later phases of multi-phase enemies."""
+    ti, tf = frame.tok_ints, frame.tok_feats
+    later = {int(ti[j, 3]): float(tf[j, 3]) for j in
+             np.flatnonzero((ti[:, 0] == COMBAT_STAT) & (ti[:, 2] == ENEMY) & (tf[:, 0] == 1))}
+    out = {}
+    for j in np.flatnonzero((ti[:, 0] == CREATURE) & (ti[:, 2] == ENEMY)):
+        f = tf[j]
+        rest = later.get(int(j), 0.0)
+        out.setdefault(int(ti[j, 1]), []).append((float(f[1]) + rest, (float(f[0]) if f[3] else 0.0) + rest))
+    return out
+
+
+def _boss_damage(start, end):
+    total = sum(m for entries in start.values() for m, _ in entries)
+    left = sum(hp for key, entries in start.items() for _, hp in end.get(key, [])[:len(entries)])
+    return float(np.clip(1 - left / total, 0, 1)) if total > 0 else 0.0
+
+
+def _enemy_left(frame):
+    ti, tf = getattr(frame, "tok_ints", None), getattr(frame, "tok_feats", None)
+    if ti is None or tf is None or not len(ti):
+        return 0.0
+    mask = (ti[:, 0] == CREATURE) & (tf[:, 5] == 0) & (tf[:, 3] > 0)
+    hp, maximum = float(tf[mask, 0].sum()), float(tf[mask, 1].sum())
+    return hp / maximum if maximum > 0 else 0.0
+
+
+def _potions_held(frame):
+    ti = frame.tok_ints
+    return int(((ti[:, 0] == POTION) & (ti[:, 2] == ALLY)).sum())
+
+
+def _deck_view(frame):
+    """Keep only the player and inventory records needed by snapshot consumers."""
+    kind, zone = frame.tok_ints[:, 0], frame.tok_ints[:, 2]
+    keep = ((kind == 1) | ((kind == CREATURE) & (zone == ALLY)) | ((kind == 4) & (zone == 7))
+            | (((kind == 5) | (kind == POTION)) & (zone == ALLY)))
+    ints, feats = frame.tok_ints[keep].copy(), frame.tok_feats[keep].copy()
+    ints[:, 3] = -1
+    feats[ints[:, 0] == 1, 14:] = 0
+    header = frame.header.copy()
+    header[1:4] = 13, len(ints), 0
+    return replace(frame, header=header, tok_ints=ints, tok_feats=feats, tok_priv=frame.tok_priv[keep].copy(),
+                   cand_ints=frame.cand_ints[:0].copy(), cand_feats=frame.cand_feats[:0].copy(), labels=None, extra={})
+
+
+def hp_potential(settings, hp, maximum, initial_max):
+    fraction = min(1.0, max(0.0, hp / max(1.0, maximum)))
+    return settings.run_hp_shaping * maximum / initial_max * (
+        fraction + settings.hp_concavity * fraction * (1.0 - fraction))
+
+
+@dataclass
+class EpisodeState:
+    spec: dict = field(default_factory=dict)
+    hp_start: int = 0
+    max_hp: int = 1
+    floor: int = 0
+    act: int = 0
+    total_reward: float = 0.0
+    potions: int = 0
+    held: int = 0
+    pending_discards: list = field(default_factory=list)
+    snapshot_step: int = -10
+    snapshot_view: object = None
+    combat_entry: dict | None = None
+    room: int = 0
+    combat_act: int = 0
+    combat_encounter: int = 0
+    encounter: str | None = None
+    bosses: list = field(default_factory=list)
+    enemy_start: dict = field(default_factory=dict)
+    stage: int = 0
+
+
+def combat_reward(settings, state, before, after, win):
+    spec = state.spec
+    damage = _boss_damage(state.enemy_start, _enemy_hp(before)) if state.room == 3 and not win else 0.0
+    if spec.get("next_encounter"):
+        if win:
+            return settings.win_reward + settings.boss_win_bonus
+        stage = max(state.stage, int(after.header[23]))
+        if stage > state.stage:
+            damage = 0.0
+        return settings.lose_reward + settings.boss_dmg_coef * (int(stage > 0) + damage) / 2
+    boss = state.room == 3
+    return ((settings.win_reward if win else settings.lose_reward)
+            + settings.hp_coef * (after.hp - state.hp_start) / state.max_hp
+            - (0.0 if boss else settings.potion_coef * state.potions)
+            + (settings.boss_win_bonus if win and spec.get("slot") == "boss" else 0.0)
+            + (settings.boss_dmg_coef * damage if boss and not win else 0.0))
+
+
+def run_reward(settings, state, before, after, terminal, win, combat_win):
+    reward = settings.floor_reward * max(0, after.floor - state.floor)
+    milestones = {1: settings.act1_boss_reward, 2: settings.act2_boss_reward}
+    reward += sum(milestones.get(act, 0.0) for act in range(state.act + 1, after.act + 1))
+    if state.room == 3 and state.combat_act == 2 and combat_win and not terminal:
+        if not any(act == 2 for act, _ in state.bosses):
+            reward += settings.act3_boss_reward
+    if settings.run_hp_shaping:
+        reward += hp_potential(settings, after.hp, after.max_hp, state.max_hp) - hp_potential(
+            settings, before.hp, before.max_hp, state.max_hp)
+    if terminal:
+        reward += settings.victory_reward + settings.act3_boss2_reward if win else settings.lose_reward
+    return reward
+
+
+def infer(model, inputs, generator=None, *, greedy=False):
+    output = model(*inputs)
+    log_probs = output.logits.log_softmax(-1)
+    if greedy:
+        actions = output.logits.argmax(-1)
+    else:
+        # Exponential races are equivalent to a categorical sample and work in batches.
+        noise = torch.empty_like(log_probs).exponential_(generator=generator)
+        actions = (log_probs - noise.log()).argmax(-1)
+    return actions, log_probs.gather(1, actions[:, None]).squeeze(1), output.value
+
+
+class CPUInference:
+    def __init__(self, model, rows, seed):
+        self.model = model.eval()
+        self.inputs = tuple(torch.from_numpy(rows[field]) for field in OBS_FIELDS)
+        self.outputs = tuple(torch.from_numpy(rows[field]) for field in ("action", "logp", "value"))
+        self.generator = torch.Generator().manual_seed(seed)
+
+    @torch.inference_mode()
+    def __call__(self, start, count, *, bootstrap=False):
+        inputs = tuple(value[start:start + count] for value in self.inputs)
+        if bootstrap:
+            self.outputs[2][start:start + count].copy_(self.model(*inputs).value)
+            return
+        for target, value in zip(self.outputs, infer(self.model, inputs, self.generator), strict=True):
+            target[start:start + count].copy_(value)
+
+
+def reset_request(seed):
+    return "reset", {"seed": seed}
+
+
+def status_of(frame, previous, limit):
+    if frame.done:
+        return True, True
+    if frame.stuck or not frame.num_actions:
+        return True, True
+    return False, previous >= limit
+
+
+def transition_reward(before, after, terminal):
+    if "reward" in after.extra:
+        try:
+            reward = float(after.extra["reward"])
+        except (ValueError, TypeError) as exc:
+            raise STS2HostError("The STS2 host returned an invalid reward") from exc
+        if not isfinite(reward):
+            raise STS2HostError("The STS2 host returned a non-finite reward")
+        return reward
+    # The compact header has no reward column. Use a documented training reward
+    # when the host supplies no explicit one.
+    return (float(after.combats_won - before.combats_won)
+            + (1.0 if after.victory else -1.0) * terminal)
+
+
+def encounter_weight(entry, power):
+    combat = entry[1]
+    kind = str(combat.get("kind", combat.get("type", combat.get("encounter_type", "")))).lower()
+    room = str(combat.get("room", "")).lower()
+    if room == "boss" or combat.get("boss") is True or combat.get("is_boss") is True or "boss" in kind:
+        return 3.0 ** power
+    if room == "elite" or combat.get("elite") is True or combat.get("is_elite") is True or "elite" in kind:
+        return 2.0 ** power
+    return 1.0
+
+
+class RolloutActor:
+    def __init__(self, env, rows, model, settings, policy, on_recovery=None):
+        self.env, self.rows, self.model, self.settings, self.policy = env, rows, model, settings, policy
+        self.on_recovery = on_recovery
+        streams = np.random.SeedSequence(settings.seed).spawn(settings.envs + 1)
+        self.rng = np.random.default_rng(streams[0])
+        self.scenarios = [np.random.default_rng(stream) for stream in streams[1:]]
+        self.pool = deque(maxlen=settings.pool_size)
+        self.frames = [None] * settings.envs
+        self.resetting = set()
+        self.practice_reset = [None] * settings.envs
+        self.lane_failures = [0] * settings.envs
+        self.practice = [False] * settings.envs
+        self.practice_capable = np.zeros(settings.envs, dtype=bool)
+        eligible = settings.envs * settings.failure_fraction
+        if eligible:
+            count = int(eligible)
+            self.practice_capable[:count] = True
+            if count < settings.envs and eligible > count:
+                self.practice_capable[count] = True
+            self.practice_probability = np.clip(eligible - np.arange(settings.envs), 0.0, 1.0)
+        else:
+            self.practice_probability = np.zeros(settings.envs)
+        self.last_snapshot = [None] * settings.envs
+        self.combat = [None] * settings.envs
+        self.lengths = [0] * settings.envs
+        self.restarted = [False] * settings.envs
+        self.tail = len(rows["action"]) - settings.envs
+        self.repro = (settings.shaped_rewards or settings.run_fraction != 1.0
+                      or settings.failure_restart_frac > 0 or settings.catalog_path is not None)
+        self.episodes = [EpisodeState() for _ in range(settings.envs)]
+        self.collection = 0
+        self.progress_wins = []
+        self.progress_version = None
+        self.catalog = GameCatalog(settings.catalog_path)
+        self.curriculum = None
+        if self.repro:
+            binary = getattr(env, "config", None) or env.hosts[0].config
+            cfg = CurriculumConfig(character=binary.character, ascension=binary.ascension,
+                                   **{f.name: getattr(settings, f.name) for f in fields(CurriculumConfig)
+                                      if f.name not in ("character", "ascension")})
+            self.curriculum = CombatCurriculum(self.catalog, cfg, settings.seed)
+            self.curriculum.failure_rng = self.rng
+        self.pools = SnapshotPools(settings.snapshot_pool, settings.failure_pool_size if settings.failure_restart_frac else 0)
+        self.act_pools = {a: deque(maxlen=settings.act_start_pool) for a in (1, 2)}
+        self.free_potions = {i for i, key in self.catalog.ids.items()
+                             if key.startswith("POTION.") and key.split(".", 1)[1] in settings.potion_free}
+        self._future = None
+        self._future_current = [None] * settings.envs
+
+    def seed(self, lane):
+        return str(self.scenarios[lane].integers(0, 2**63, dtype=np.int64))
+
+    def start_episodes(self, lanes):
+        for lane in lanes:
+            if self.repro:
+                spec = None
+                if not self.curriculum.is_run_lane(lane, self.settings.envs):
+                    spec = self.curriculum.sample(pools=self.pools)
+                if spec is None:
+                    params = self._run_reset_params(lane)
+                else:
+                    params = {"mode": "combat", "spec": {k: v for k, v in spec.items() if not k.startswith("_")}}
+                    params.update(self._cut_flags())
+                self._send_reset(lane, params, spec)
+                continue
+            practice = bool(self.pool and self.practice_capable[lane]
+                            and self.rng.random() < self.practice_probability[lane])
+            entry = None
+            if practice:
+                weights = np.asarray([encounter_weight(entry, self.settings.boss_loss_power) for entry in self.pool])
+                entry = self.pool[self.rng.choice(len(self.pool), p=weights / weights.sum())]
+                snapshot, combat = entry
+                binary = self.env.hosts[lane].config
+                combat_spec = {k: v for k, v in combat.items()
+                               if k not in ("deck", "relics", "potions") or isinstance(v, list)}
+                spec = {"character": binary.character, "ascension": binary.ascension, **combat_spec,
+                        "player_snapshot": snapshot}
+                if "seed" not in spec:
+                    spec["seed"] = self.seed(lane)
+                params = {"mode": "combat", "spec": spec}
+            else:
+                params = {"seed": self.seed(lane)}
+            self._send_reset(lane, params, entry)
+
+    def _drop_practice_reset(self, lane):
+        entry = self.practice_reset[lane]
+        self.practice_reset[lane] = None
+        if self.repro:
+            if entry and "player_snapshot" in entry:
+                groups = (*self.pools.monster, *self.pools.elite, *self.pools.boss, *self.pools.probe,
+                          self.pools.boss2, self.pools.failures)
+                for pool in groups:
+                    retained = [candidate for candidate in pool
+                                if not (candidate["snap"] == entry["player_snapshot"] and candidate["act"] == entry["act"]
+                                        and (candidate["encounter"] == entry["encounter"] or entry.get("probe")))]
+                    pool.clear()
+                    pool.extend(retained)
+            return
+        while entry is not None and entry in self.pool:
+            self.pool.remove(entry)
+
+    def _respawn(self, lane, error):
+        while True:
+            self.lane_failures[lane] += 1
+            if self.lane_failures[lane] > MAX_CONSECUTIVE_LANE_FAILURES:
+                raise STS2LaneError(lane, f"{self.lane_failures[lane]} consecutive host failures: {error}") from error
+            if self.on_recovery is not None:
+                self.on_recovery(lane)
+            try:
+                self.env.respawn_lane(lane)
+                return
+            except STS2HostError as exc:
+                error = exc
+
+    def _run_reset_params(self, lane):
+        params = {"mode": "run", "seed": self.seed(lane)}
+        if self.repro:
+            params.update(self._cut_flags(), snapshots=True)
+            probs = self.settings.run_start_probs
+            if probs[0] < 1:
+                act = int(self.rng.choice(3, p=np.asarray(probs) / sum(probs)))
+                if self.act_pools.get(act):
+                    params["act_start"] = self.act_pools[act][int(self.rng.integers(len(self.act_pools[act])))]
+        return params
+
+    def _cut_flags(self):
+        return {"loop_cut": self.settings.loop_cut, "stall_turns": self.settings.stall_turns}
+
+    def _send_reset(self, lane, params, entry=None):
+        self.resetting.add(lane)
+        self.frames[lane] = None
+        self.lengths[lane] = 0
+        self.last_snapshot[lane] = None
+        self.combat[lane] = None
+        while True:
+            self.practice_reset[lane] = entry
+            self.practice[lane] = entry is not None
+            self.restarted[lane] = (entry is not None and entry.get("slot") == "failure"
+                                    if self.repro else entry is not None)
+            self.episodes[lane] = EpisodeState(spec=entry if self.repro and entry is not None else
+                                               params.get("spec", {}))
+            try:
+                self.env.send(lane, "reset", params)
+                return
+            except STS2HostError as exc:
+                self._drop_practice_reset(lane)
+                self._respawn(lane, exc)
+                params, entry = self._run_reset_params(lane), None
+
+    def _capture_combat(self, lane, frame):
+        if frame.extra.get("snapshot") is not None:
+            self.last_snapshot[lane] = frame.extra["snapshot"]
+        snapshot = frame.extra.get("snapshot", self.last_snapshot[lane])
+        combat = frame.extra.get("combat")
+        if snapshot is not None and isinstance(combat, dict):
+            self.combat[lane] = snapshot, combat
+
+    def _observe(self, lane, frame):
+        state = self.episodes[lane]
+        if not self.practice[lane]:
+            extra = frame.extra
+            ast = extra.get("act_start")
+            if self.repro and isinstance(ast, dict) and ast.get("Act") in self.act_pools:
+                self.act_pools[ast["Act"]].append(ast)
+            if "snapshot" in extra:
+                self.last_snapshot[lane] = extra["snapshot"]
+                state.snapshot_step = self.lengths[lane]
+                if self.repro:
+                    # The snapshot view is only retained while it is eligible
+                    # for reuse. No observation is serialized into the reset.
+                    state.snapshot_view = _deck_view(frame)
+                    if self.rng.random() < self.settings.probe_prob:
+                        self.pools.add_probe(frame.act, extra["snapshot"], state.snapshot_view)
+            combat = extra.get("combat")
+            if isinstance(combat, dict):
+                state.room = _room(combat)
+                state.combat_act = int(combat.get("act", frame.act))
+                state.encounter = combat.get("encounter")
+                state.combat_encounter = self.catalog.encounter_id(state.encounter)
+                state.combat_entry = None
+                snapshot = self.last_snapshot[lane]
+                fresh = self.lengths[lane] - state.snapshot_step in (0, 1)
+                if self.repro and snapshot is not None and fresh and all(k in combat for k in ("act", "room", "encounter")):
+                    previous = next((enc for act, enc in state.bosses if act == state.combat_act), None)
+                    second = state.room == 3 and any(act == state.combat_act for act, _ in state.bosses)
+                    nxt = (self.catalog.encounter_name(frame.header[17])
+                           if state.room == 3 and not second else None)
+                    state.combat_entry = self.pools.add(
+                        combat, snapshot, state.snapshot_view, second=second, next_encounter=nxt,
+                        prev_encounter=previous if second else None)
+        elif not self.lengths[lane]:
+            state.room = _room(state.spec) or _room(frame.extra.get("combat"))
+            state.combat_act = int(state.spec.get("act", frame.act))
+            state.encounter = state.spec.get("encounter")
+            state.combat_encounter = self.catalog.encounter_id(state.encounter)
+            if self.settings.shaped_rewards and state.room == 3:
+                state.enemy_start = _enemy_hp(frame)
+        if frame.in_combat and not state.room:
+            state.combat_act = frame.act
+            # The compact global token carries the room code even when the
+            # host's optional combat metadata is disabled.
+            global_rows = np.flatnonzero(frame.tok_ints[:, 0] == 1)
+            if len(global_rows):
+                value = int(frame.tok_feats[global_rows[0], 14])
+                if value in (1, 2, 3):
+                    state.room = value
+        if frame.in_combat and state.room == 3 and not state.combat_encounter:
+            state.combat_encounter = int(frame.header[16])
+
+    def _receive_reset(self, lane, frame):
+        self.resetting.remove(lane)
+        if isinstance(frame, STS2HostError):
+            self._drop_practice_reset(lane)
+            self._respawn(lane, frame)
+            self._send_reset(lane, self._run_reset_params(lane))
+            return
+        if frame.done or frame.stuck or not frame.num_actions:
+            if self.practice_reset[lane] is None:
+                self._respawn(lane, STS2HostError("STS2 run reset did not return a legal decision"))
+            self._drop_practice_reset(lane)
+            self._send_reset(lane, self._run_reset_params(lane))
+            return
+        self.practice_reset[lane] = None
+        self.frames[lane] = frame
+        self._future_current[lane] = None
+        state = self.episodes[lane]
+        state.hp_start, state.max_hp = frame.hp, max(1, frame.max_hp)
+        state.floor, state.act = frame.floor, frame.act
+        if self.settings.shaped_rewards:
+            state.held = _potions_held(frame)
+        self._observe(lane, frame)
+        if not self.repro and self.settings.failure_fraction:
+            self._capture_combat(lane, frame)
+
+    def _record_transition(self, lane, row, after, version):
+        rows, before = self.rows, self.frames[lane]
+        state, settings = self.episodes[lane], self.settings
+        length = self.lengths[lane] + 1
+        limit = settings.max_steps_combat if self.repro and self.practice[lane] else settings.max_episode_steps
+        terminal, end = status_of(after, length, limit)
+        combat_win = after.combats_won > before.combats_won or (after.victory and not before.victory)
+        practice = self.practice[lane]
+        stuck = after.stuck or (not after.done and not after.num_actions)
+        if self.repro and end and not terminal:
+            terminal = stuck = True
+        stage = int(after.header[23])
+        chain = bool(state.spec.get("next_encounter"))
+        practice_end = practice and (end or combat_win and not chain)
+        if practice_end and combat_win:
+            terminal = True
+        end = end or practice_end
+        win = not stuck and (after.victory or (practice_end and combat_win and not chain))
+        instantaneous = (not practice and not before.in_combat and isinstance(after.extra.get("combat"), dict)
+                         and (after.done or combat_win))
+        if instantaneous:
+            self.lengths[lane] = length
+            self._observe(lane, after)
+        combat_end = (before.in_combat or instantaneous) and (
+            combat_win or not after.in_combat or end or int(before.header[23]) != stage)
+        combat_win = not stuck and (combat_win or (combat_end and not terminal and not after.in_combat))
+        # Legacy collection continues to accept explicit host rewards.
+        if settings.shaped_rewards:
+            action = before.cand_ints[int(rows["action"][row])]
+            if action[0] == USE_POTION:
+                target = int(action[1])
+                if not (0 <= target < len(before.tok_ints) and int(before.tok_ints[target, 1]) in self.free_potions):
+                    state.potions += 1
+            if practice:
+                if chain and int(before.header[23]) > 0 and not state.enemy_start:
+                    state.enemy_start = _enemy_hp(before)
+                reward = combat_reward(settings, state, before, after, win) if end else 0.0
+            else:
+                reward = run_reward(settings, state, before, after, terminal, win, combat_win)
+                if action[0] == DISCARD_POTION:
+                    state.pending_discards.append((self.collection, row))
+                held = _potions_held(after)
+                if held > state.held:
+                    del state.pending_discards[:held - state.held]
+                state.held = held
+                if end or after.decision_kind == MAP:
+                    for collection, pending in state.pending_discards:
+                        if collection == self.collection and pending != row:
+                            rows["reward"][pending] -= settings.potion_discard_penalty
+                            state.total_reward -= settings.potion_discard_penalty
+                        else:
+                            # Earlier slots may already belong to the learner.
+                            reward -= settings.potion_discard_penalty
+                    state.pending_discards.clear()
+        else:
+            reward = transition_reward(before, after, terminal and not (practice_end and combat_win))
+        self.lengths[lane] = length
+        state.total_reward += reward
+        if not self.repro and self.settings.failure_fraction:
+            if not practice and self.combat[lane] is not None and before.in_combat and terminal and not combat_win:
+                self.pool.append(self.combat[lane])
+            if combat_win or before.in_combat and not after.in_combat:
+                self.combat[lane] = None
+            self._capture_combat(lane, after)
+        if self.repro and combat_end and not practice:
+            entry = state.combat_entry
+            if settings.failure_restart_frac > 0 and entry is not None and after.done and not after.victory and not stuck:
+                self.pools.add_failure(entry, entry["snap"], entry["view"], floor=before.floor,
+                                       second=bool(entry.get("second")), next_encounter=entry.get("next"),
+                                       prev_encounter=entry.get("prev"))
+            if state.room == 3 and combat_win:
+                encounter = state.encounter or self.catalog.encounter_name(before.header[16])
+                state.bosses.append((state.combat_act, encounter))
+        if self.repro and practice_end:
+            spec = state.spec
+            if spec.get("slot") is None:
+                self.progress_wins.append(win)
+            if not stuck and chain:
+                self.curriculum.record(("chain", spec["encounter"], spec["next_encounter"]), win)
+            elif not stuck and spec.get("second"):
+                self.curriculum.record(("b2", spec["encounter"]), win)
+        rows["reward"][row] = reward
+        rows["done"][row] = terminal
+        rows["episode_end"][row] = end
+        rows["version"][row] = version
+        rows["lane_id"][row] = lane
+        rows["next_value"][row] = 0
+        rows["combat"][row] = before.in_combat
+        rows["run_end"][row] = end and not practice
+        rows["act"][row] = after.act
+        rows["floor"][row] = after.floor
+        rows["win"][row] = after.victory and not stuck
+        rows["practice_end"][row] = practice_end
+        rows["practice_win"][row] = practice_end and win
+        rows["restart"][row] = self.restarted[lane]
+        rows["mode"][row] = MODE_COMBAT if practice else MODE_RUN
+        rows["stuck"][row] = stuck
+        rows["run_return"][row] = state.total_reward if end else 0.0
+        rows["hp_delta"][row] = (after.hp - state.hp_start) / state.max_hp if end else 0.0
+        rows["combat_end"][row] = combat_end and not stuck and (terminal or not end or combat_win)
+        rows["combat_win"][row] = combat_end and combat_win
+        rows["combat_room"][row] = state.room if before.in_combat or instantaneous else 0
+        rows["combat_act"][row] = state.combat_act if before.in_combat or instantaneous else before.act
+        rows["combat_encounter"][row] = state.combat_encounter if before.in_combat or instantaneous else 0
+        rows["decision_kind"][row] = before.decision_kind
+        if self._future is not None:
+            before_summary = self._future_current[lane] or FutureObservation.from_frame(before)
+            after_summary = FutureObservation.from_frame(after, stuck=stuck)
+            self._future[row] = (before_summary, after_summary)
+            self._future_current[lane] = after_summary if not end else None
+        self.restarted[lane] = False
+        state.floor, state.act = max(state.floor, after.floor), after.act
+        if not practice and combat_end:
+            state.room = 0
+            state.combat_encounter = 0
+            state.encounter = None
+            state.combat_entry = None
+        if practice and chain and stage > state.stage:
+            state.stage = stage
+            state.enemy_start = _enemy_hp(after) if after.in_combat else {}
+            state.combat_encounter = self.catalog.encounter_id(state.spec["next_encounter"])
+        if not end and not instantaneous:
+            self._observe(lane, after)
+        self.frames[lane] = after
+        return terminal, end
+
+    def _bootstrap(self, transitions):
+        if transitions:
+            for index, (_, frame) in enumerate(transitions):
+                pack_observation(frame, self.rows, self.tail + index, self.model)
+            self.policy(self.tail, len(transitions), bootstrap=True)
+            self.rows["next_value"][[row for row, _ in transitions]] = self.rows["value"][self.tail:self.tail + len(transitions)]
+
+    def _poll(self, timeout=None):
+        try:
+            return self.env.poll_ready(timeout)
+        except STS2LaneError as exc:
+            return exc.replies | {exc.lane: exc}
+
+    def collect(self, count, version):
+        rows, lanes = self.rows, self.settings.envs
+        if not 0 <= count <= self.tail:
+            raise ValueError("STS2 rollout does not fit its slot")
+        if not count:
+            return self.pools.failure_count() if self.repro else len(self.pool)
+        self.collection += 1
+        if self.repro and self.progress_version != version:
+            self.curriculum.update_progress(self.progress_wins)
+            self.progress_wins.clear()
+            self.progress_version = version
+        self._future = [None] * count if self.settings.future_horizon > 0 else None
+        rows["fh_valid"][:count] = False
+        rows["fh_target"][:count] = 0
+        self.start_episodes(lane for lane in range(lanes) if self.frames[lane] is None and lane not in self.resetting)
+        asynchronous = self.settings.async_collect and lanes > 1
+        pending_steps, live_rows, retry_rows = {}, {}, {}
+
+        def recover_step(lane, row, error):
+            previous = live_rows.pop(lane, None)
+            if previous is not None:
+                # Truncate at the last confirmed observation and retain its
+                # bootstrap value, computed before sending the failed action.
+                rows["episode_end"][previous] = True
+                rows["stuck"][previous] = True
+            self._respawn(lane, error)
+            self._send_reset(lane, self._run_reset_params(lane))
+            # Keep this row reserved for the lane to preserve its time order.
+            retry_rows[lane] = row
+
+        def send_step(lane, row):
+            previous = live_rows.get(lane)
+            if previous is not None:
+                rows["next_value"][previous] = rows["value"][row]
+            try:
+                self.env.send(lane, "step", {"action": int(rows["action"][row])})
+            except STS2HostError as exc:
+                recover_step(lane, row, exc)
+            else:
+                pending_steps[lane] = row
+
+        start = 0
+        while start < count or pending_steps or retry_rows or (not asynchronous and self.resetting):
+            if asynchronous or not (pending_steps or self.resetting):
+                if retry_rows:
+                    for lane, row in list(retry_rows.items()):
+                        if self.frames[lane] is not None:
+                            del retry_rows[lane]
+                            pack_observation(self.frames[lane], rows, row, self.model)
+                            self.policy(row, 1)
+                            send_step(lane, row)
+                active = [lane for lane, frame in enumerate(self.frames)
+                          if frame is not None and lane not in pending_steps][:count - start]
+                if active:
+                    for row, lane in enumerate(active, start):
+                        pack_observation(self.frames[lane], rows, row, self.model)
+                    self.policy(start, len(active))
+                    for row, lane in enumerate(active, start):
+                        send_step(lane, row)
+                    start += len(active)
+            replies = self._poll()
+            if asynchronous:
+                replies.update(self._poll(0))
+            else:
+                while len(replies) < len(pending_steps) + len(self.resetting):
+                    replies.update(self._poll())
+                replies = dict(sorted(replies.items()))
+            resets, bootstrap = [], []
+            for lane, frame in replies.items():
+                if lane in self.resetting:
+                    self._receive_reset(lane, frame)
+                    continue
+                row = pending_steps.pop(lane)
+                try:
+                    if isinstance(frame, STS2HostError):
+                        raise frame
+                    terminal, end = self._record_transition(lane, row, frame, version)
+                except STS2HostError as exc:
+                    recover_step(lane, row, exc)
+                    continue
+                self.lane_failures[lane] = 0
+                live_rows.pop(lane, None)
+                if end:
+                    resets.append(lane)
+                    if not terminal:
+                        bootstrap.append((row, frame))
+                else:
+                    live_rows[lane] = row
+            self.start_episodes(resets)
+            self._bootstrap(bootstrap)
+        self._bootstrap([(row, self.frames[lane]) for lane, row in live_rows.items()])
+        if self._future is not None:
+            rollout_future_labels(rows, self._future, count, lanes, self.settings.future_horizon)
+            self._future = None
+        return self.pools.failure_count() if self.repro else len(self.pool)
+
+
+@dataclass(frozen=True, slots=True)
+class FutureObservation:
+    in_combat: bool
+    key: tuple[int, int]
+    hp: int
+    max_hp: int
+    done: bool
+    victory: bool
+    stuck: bool
+    enemy_left: float
+
+    @classmethod
+    def from_frame(cls, frame, *, stuck=False):
+        header = getattr(frame, "header", ())
+        if header is None:
+            header = ()
+        in_combat = bool(header[11]) if len(header) > 11 else bool(getattr(frame, "in_combat", False))
+        key = (int(header[7]) if len(header) > 7 else int(getattr(frame, "floor", 0)),
+               int(header[23]) if len(header) > 23 else 0)
+        return cls(in_combat, key, getattr(frame, "hp", None), getattr(frame, "max_hp", 1),
+                   bool(getattr(frame, "done", False)), bool(getattr(frame, "victory", False)),
+                   bool(getattr(frame, "stuck", False)) or stuck, _enemy_left(frame) if in_combat else 0.0)
+
+
+def _label_fight(obs, values, rewards, after, boot, horizon, *, complete, lost):
+    """The five reference targets on one contiguous combat segment.
+
+    A collector chunk can end inside a combat. In that case only windows for
+    which the complete horizon is available can be supervised.
+    """
+    n = len(obs)
+    valid = np.zeros(n, dtype=bool)
+    target = np.zeros((n, 5), dtype=np.float32)
+    if after is None or after.stuck or after.hp is None or horizon <= 0:
+        return valid, target
+    starts = np.arange(n)
+    stops = np.minimum(starts + horizon, n)
+    valid[:] = complete | (starts + horizon <= n)
+    hp = np.array([o.hp for o in obs] + [0 if lost else after.hp])
+    max_hp = np.maximum([o.max_hp for o in obs], 1)
+    left = np.array([o.enemy_left for o in obs] + [
+        obs[-1].enemy_left if lost else 0.0 if complete else after.enemy_left])
+    cumulative = np.concatenate(([0.0], np.cumsum(rewards, dtype=np.float64)))
+    v = np.append(np.asarray(values, dtype=np.float64), boot)
+    target[:, 0] = cumulative[stops] - cumulative[starts] + v[stops] - v[starts]
+    target[:, 1] = (hp[stops] - hp[starts]) / max_hp
+    target[:, 2] = left[stops] - left[starts]
+    ended = complete & (stops == n)
+    target[:, 3] = ended & (not lost)
+    target[:, 4] = ended & lost
+    target[~valid] = 0
+    return valid, target
+
+
+def future_labels(obs, values, rewards, boot, after, H):
+    """Reference future-head labels for a trajectory ending at a fight boundary."""
+    n = len(obs)
+    valid, target = np.zeros(n, bool), np.zeros((n, 5), np.float32)
+    if not n or H <= 0:
+        return valid, target
+    frames = [FutureObservation.from_frame(o) for o in obs]
+    final = FutureObservation.from_frame(after) if after is not None else None
+    i = 0
+    while i < n:
+        if not frames[i].in_combat:
+            i += 1
+            continue
+        j = i + 1
+        while j < n and frames[j].in_combat and frames[j].key == frames[i].key:
+            j += 1
+        nxt = frames[j] if j < n else final
+        if nxt is not None:
+            lost = nxt.done and not nxt.victory
+            next_value = 0.0 if nxt.done else float(values[j]) if j < n else boot
+            valid[i:j], target[i:j] = _label_fight(frames[i:j], values[i:j], rewards[i:j],
+                                                   nxt, next_value, H, complete=True, lost=lost)
+        i = j
+    return valid, target
+
+
+def rollout_future_labels(rows, transitions, count, lanes, horizon):
+    """Compute labels on lane-local sequences after all next values are known."""
+    order = np.argsort(rows["lane_id"][:count], kind="stable")
+    lengths = np.bincount(rows["lane_id"][:count], minlength=lanes)
+    start = 0
+    for length in lengths:
+        indices = order[start:start + length]
+        start += length
+        i = 0
+        while i < length:
+            first = int(indices[i])
+            if not transitions[first][0].in_combat:
+                i += 1
+                continue
+            j = i + 1
+            key = transitions[first][0].key
+            while j < length:
+                previous, current = int(indices[j - 1]), int(indices[j])
+                frame = transitions[current][0]
+                if (rows["episode_end"][previous] or rows["combat_end"][previous]
+                        or not frame.in_combat or frame.key != key):
+                    break
+                j += 1
+            batch = indices[i:j]
+            last = batch[-1]
+            obs = [transitions[row][0] for row in batch]
+            after = transitions[last][1]
+            complete = bool(rows["combat_end"][last]) or not after.in_combat or after.key != obs[-1].key
+            if not rows["stuck"][last] and not (rows["episode_end"][last] and not complete):
+                lost = complete and after.done and not after.victory
+                valid, target = _label_fight(obs, rows["value"][batch], rows["reward"][batch],
+                                             after, float(rows["next_value"][last]), horizon,
+                                             complete=complete, lost=lost)
+                rows["fh_valid"][batch], rows["fh_target"][batch] = valid, target
+            i = j
+
+
+def gaussian_advantage(rows, count, lanes, gamma, gae_lambda):
+    # Group indices by lane while preserving the time order within each lane.
+    lane_ids = rows["lane_id"][:count]
+    order = np.argsort(lane_ids, kind="stable")
+    lengths = np.bincount(lane_ids, minlength=lanes)
+    ends = lengths.cumsum()
+    delta = rows["reward"][:count] + gamma * rows["next_value"][:count] * ~rows["done"][:count] - rows["value"][:count]
+    carry = np.zeros(lanes, dtype=np.float32)
+    for offset in range(1, int(lengths.max()) + 1):
+        active = lengths >= offset
+        batch = order[ends[active] - offset]
+        carry[active] = delta[batch] + gamma * gae_lambda * carry[active] * ~rows["episode_end"][batch]
+        rows["advantage"][batch] = carry[active]
+    rows["returns"][:count] = rows["advantage"][:count] + rows["value"][:count]
+
+
+def local_worker(runtime, binary, model_config, settings, ring_spec, slot, policy_model, connection, banks=1):
+    def stop(_signal, _frame):
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, stop)
+    torch.set_num_threads(1)
+    with connection, RolloutShmRing.attach(ring_spec) as ring, STS2PipelinedVecEnv(runtime, binary, settings.envs) as env:
+        workers = ring.spec.num_slots // banks
+        bank_rows = [ring.slot(slot + bank * workers) for bank in range(banks)]
+
+        def learner_policy(start, count, *, bootstrap=False):
+            connection.send_bytes(ROLLOUT_TOKEN.pack(INFER, count, (start << 1) | bootstrap))
+            if connection.recv_bytes(16) != ROLLOUT_TOKEN.pack(INFER, count, (start << 1) | bootstrap):
+                raise RuntimeError("Mismatched STS2 inference acknowledgement")
+
+        def report_recovery(lane):
+            connection.send_bytes(ROLLOUT_TOKEN.pack(RECOVER, lane, 0))
+
+        if policy_model is not None:
+            policies = [CPUInference(policy_model, rows, settings.action_seed) for rows in bank_rows]
+            for policy in policies[1:]:
+                policy.generator = policies[0].generator
+        else:
+            policies = [learner_policy] * banks
+        actor = RolloutActor(env, bank_rows[0], model_config, settings, policies[0], report_recovery)
+        while True:
+            try:
+                operation, count, version = ROLLOUT_TOKEN.unpack(connection.recv_bytes(16))
+            except EOFError:
+                return
+            if operation == STOP:
+                return
+            if operation != COLLECT:
+                raise RuntimeError("Invalid STS2 actor command")
+            bank, version = divmod(version, 2**32)
+            actor.rows, actor.policy = bank_rows[bank], policies[bank]
+            pool_size = actor.collect(count, version)
+            gaussian_advantage(actor.rows, count, settings.envs, settings.gamma, settings.gae_lambda)
+            connection.send_bytes(ROLLOUT_TOKEN.pack(slot, count, (version << 32) | pool_size))

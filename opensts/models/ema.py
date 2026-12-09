@@ -23,12 +23,19 @@ class ExponentialMovingAverage:
         current = model.state_dict()
         if current.keys() != self.shadow.keys():
             raise ValueError("EMA weights do not match the model")
+        shadows, values = [], []
+        weight = 1 - self.decay
         for name, value in current.items():
             shadow = self.shadow[name]
-            if shadow.is_floating_point() or shadow.is_complex():
-                shadow.lerp_(value, 1 - self.decay)
+            if shadow.is_floating_point():
+                shadows.append(shadow)
+                values.append(value)
+            elif shadow.is_complex():
+                shadow.lerp_(value, weight)
             else:
                 shadow.copy_(value)
+        if shadows:
+            torch._foreach_lerp_(shadows, values, weight)
         self.updates += 1
 
     def state_dict(self) -> dict[str, Any]:
