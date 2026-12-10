@@ -139,12 +139,12 @@ main { margin-left: var(--sidebar-width); padding: 27px clamp(16px, 2.45vw, 40px
 .chart-tools { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 5px; }
 .chart-tools small { font-size: 10px; white-space: nowrap }
 .chart-tools button { display: grid; place-items: center; min-height: 24px; padding: 2px 7px; font-size: 11px }
-.chart-tools .reset-zoom { white-space: nowrap; border-radius: 999px; }
+.chart-tools .reset-zoom, .chart-tools .toggle-all { white-space: nowrap; border-radius: 999px; }
+.chart-tools .toggle-all:hover { border-color: var(--line-strong) }
 .chart-tools .expand-chart { width: 25px; padding: 0; color: var(--muted) }
 .expand-icon { width: 11px; height: 11px; background: currentColor; clip-path: polygon(0 0, 45% 0, 45% 14%, 14% 14%, 14% 45%, 0 45%, 0 0, 100% 0, 100% 45%, 86% 45%, 86% 14%, 55% 14%, 55% 0, 100% 0, 100% 100%, 55% 100%, 55% 86%, 86% 86%, 86% 55%, 100% 55%, 100% 100%, 0 100%, 0 55%, 14% 55%, 14% 86%, 45% 86%, 45% 100%, 0 100%) }
 .legend { display: flex; flex-wrap: wrap; gap: 4px; margin: 7px 0 8px; }
 .legend button { background: var(--panel-up) }
-.legend button[aria-disabled="true"] { cursor: default }
 .line-swatch { flex: 0 0 12px; width: 12px; height: 2px; border-radius: 2px; background: var(--series-color) }
 .line-swatch.dashed { background: repeating-linear-gradient(90deg, var(--series-color) 0 3px, transparent 3px 5px) }
 .legend-value { color: var(--muted); font: 10px/1.5 var(--mono) }

@@ -76,6 +76,16 @@ function drawGraph(canvas, curves, format, bounds, zoom, weight) {
   const surface = plotCanvas(canvas);
   if (!surface) return null;
   const { ctx, width, height, ratio } = surface;
+  if (!curves.length) {
+    ctx.fillStyle = "#FCFAF6";
+    ctx.fillRect(0, 0, width, height);
+    ctx.fillStyle = "#766D61";
+    ctx.font = "12px system-ui, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("All series hidden — click a legend item or Show all", width / 2, height / 2, width - 16);
+    return null;
+  }
   const dataMin = Math.min(...curves.map(({ points }) => points[0].x));
   const dataMax = Math.max(...curves.map(({ points }) => points.at(-1).x));
   let [min, max] = zoom ?? [dataMin, dataMax];
@@ -290,18 +300,15 @@ function nearestPoint({ curve, start, end }, x) {
 
 function chartCard(plot, expanded = false) {
   const { id, title, axisLabel, mode, format, bounds, curves, hidden, inspectStream, zoomKey } = plot;
-  const activeCurves = () => {
-    const active = curves.filter(curve => !hidden.has(curve.id));
-    if (active.length) return active;
-    hidden.delete(curves[0].id);
-    return [curves[0]];
-  };
+  const activeCurves = () => curves.filter(curve => !hidden.has(curve.id));
   const box = el("article", null, "card chart");
   const heading = el("div", null, "chart-title");
   const tools = el("div", null, "chart-tools");
+  const toggleAll = el("button", null, "toggle-all");
+  toggleAll.type = "button";
   const reset = el("button", "重置缩放", "reset-zoom");
   reset.type = "button";
-  tools.append(el("small", axisLabel), reset);
+  tools.append(el("small", axisLabel), toggleAll, reset);
   heading.append(el(expanded ? "span" : "h3", expanded ? null : title), tools);
   if (!expanded) {
     const expand = el("button", null, "expand-chart");
@@ -335,8 +342,8 @@ function chartCard(plot, expanded = false) {
     button.type = "button";
     button.append(el("span", null, `line-swatch ${curve.tone}${curve.dash.length ? " dashed" : ""}`), el("span", curve.label));
     if (curve.points.length === 1) button.append(el("span", format(curve.points[0].y), "legend-value"));
+    button.title = curve.label;
     button.addEventListener("click", () => {
-      if (button.getAttribute("aria-disabled") === "true") return;
       if (hidden.has(curve.id)) hidden.delete(curve.id);
       else hidden.add(curve.id);
       clearSelection();
@@ -348,19 +355,21 @@ function chartCard(plot, expanded = false) {
 
   let axis = null, cursor = null, drag = null, clickTimer, dragged = false;
   function draw() {
-    if (!canvas.clientWidth) return;
     const active = activeCurves();
+    const action = active.length ? "Hide all" : "Show all";
+    toggleAll.textContent = action;
+    toggleAll.setAttribute("aria-label", `${action} series in ${title}`);
     const zoom = zooms.get(zoomKey);
-    if (zoom && !active.some(({ points }) => points[0].x <= zoom[1] && points.at(-1).x >= zoom[0])) zooms.delete(zoomKey);
-    reset.hidden = !zooms.has(zoomKey);
+    if (zoom && active.length && !active.some(({ points }) => points[0].x <= zoom[1] && points.at(-1).x >= zoom[0])) zooms.delete(zoomKey);
+    reset.hidden = !active.length || !zooms.has(zoomKey);
     buttons.forEach((button, index) => {
-      const shown = !hidden.has(curves[index].id);
-      const sole = shown && active.length === 1;
-      button.setAttribute("aria-pressed", String(shown));
-      button.setAttribute("aria-disabled", String(sole));
-      button.title = sole ? "至少保留一条曲线" : curves[index].label;
+      button.setAttribute("aria-pressed", String(!hidden.has(curves[index].id)));
     });
     axis = drawGraph(canvas, active, format, bounds, zooms.get(zoomKey), Number(byId("smoothing").value));
+    if (!axis) {
+      drag = null;
+      clearTimeout(clickTimer);
+    }
     if (cursor && !axis?.visible.some(item => item.curve === cursor.curve && cursor.index >= item.start && cursor.index < item.end)) cursor = null;
     paintInteraction();
   }
@@ -468,12 +477,22 @@ function chartCard(plot, expanded = false) {
     }
   }
   function resetZoom() {
+    if (!axis) return;
     clearTimeout(clickTimer);
     if (!zooms.delete(zoomKey)) return;
     if (document.activeElement === reset) canvas.focus({ preventScroll: true });
     clearSelection();
     draw();
   }
+  toggleAll.addEventListener("click", () => {
+    const hide = activeCurves().length > 0;
+    for (const { id } of curves) {
+      if (hide) hidden.add(id);
+      else hidden.delete(id);
+    }
+    clearSelection();
+    draw();
+  });
   reset.addEventListener("click", resetZoom);
   canvas.addEventListener("dblclick", resetZoom);
   canvas.addEventListener("pointerdown", event => {
@@ -498,7 +517,7 @@ function chartCard(plot, expanded = false) {
     } else if (event.pointerType !== "touch") selectPoint(position);
   });
   canvas.addEventListener("pointerup", event => {
-    if (drag?.pointer !== event.pointerId) return;
+    if (!axis || drag?.pointer !== event.pointerId) return;
     const { x, start } = drag;
     drag = null;
     if (dragged && Math.abs(x - start) >= 5) {

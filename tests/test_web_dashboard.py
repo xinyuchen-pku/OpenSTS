@@ -232,6 +232,135 @@ def test_static_assets_are_served_and_javascript_parses_when_node_is_available(t
         subprocess.run([node, "--check", str(script)], check=True, capture_output=True)
 
 
+def test_chart_series_visibility():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node.js is required to exercise chart interactions")
+    script = Path(server.__file__).parent / "static" / "app.js"
+    javascript = r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+
+class Element extends EventTarget {
+  children = [];
+  attributes = new Map();
+  clientWidth = 360;
+  clientHeight = 230;
+  value = "";
+  open = true;
+  classList = { add() {}, remove() {} };
+  text = [];
+  context = {
+    setTransform() {}, clearRect: () => { this.text.length = 0; },
+    fillText: (...args) => this.text.push(args),
+    measureText: text => ({ width: text.length * 6 }),
+    beginPath() {}, moveTo() {}, lineTo() {}, stroke() {}, setLineDash() {},
+    save() {}, restore() {}, rect() {}, clip() {}, fillRect() {}, strokeRect() {},
+  };
+  append(...children) { this.children.push(...children); }
+  replaceChildren(...children) { this.children = children; }
+  setAttribute(name, value) { this.attributes.set(name, value); }
+  getAttribute(name) { return this.attributes.get(name); }
+  getBoundingClientRect() { return { left: 0, top: 0, width: this.clientWidth, height: this.clientHeight }; }
+  getContext() { return this.context; }
+  setPointerCapture() {}
+  querySelectorAll() { return []; }
+  closest() { return { open: true }; }
+  focus() {}
+  fire(type, properties = {}) {
+    this.dispatchEvent(Object.assign(new Event(type), properties));
+  }
+}
+
+const elements = new Map();
+const document = new Element();
+document.createElement = () => new Element();
+document.getElementById = id => {
+  if (!elements.has(id)) elements.set(id, new Element());
+  return elements.get(id);
+};
+const window = new Element();
+const source = fs.readFileSync(process.argv[1], "utf8");
+const startup = source.lastIndexOf("\nconst archiveRoot =");
+assert.ok(startup >= 0);
+vm.runInNewContext(source.slice(0, startup) + `\n{
+  updateExport = renderPage = refresh = () => {};
+  bindDashboard();
+
+  const plot = {
+    id: "loss", title: "Loss", axisLabel: "Steps", mode: "steps",
+    format: String, zoomKey: "loss", hidden: new Set(),
+    curves: ["a", "b"].map((id, index) => ({
+      id, label: id, tone: "tone-0", dash: [],
+      points: [{ x: 1, y: index }, { x: 10, y: index + 1 }],
+    })),
+  };
+  const inline = chartCard(plot);
+  plots = [inline];
+  filterPlots();
+
+  const parts = box => {
+    const [heading, legend, frame] = box.children;
+    const tools = heading.children[1];
+    const [, toggle, reset, expand] = tools.children;
+    assert.equal(tools.className, "chart-tools");
+    assert.equal(toggle.className, "toggle-all");
+    assert.equal(toggle.type, "button");
+    assert.equal(reset.className, "reset-zoom");
+    const [canvas, overlay, tooltip] = frame.children;
+    return { toggle, expand, legend: legend.children, canvas, overlay, tooltip };
+  };
+  const check = ({ toggle, legend }, action, pressed) => {
+    assert.equal(toggle.textContent, action);
+    assert.equal(toggle.getAttribute("aria-label"), action + " series in Loss");
+    assert.equal(legend.map(button => button.getAttribute("aria-pressed")).join(","), pressed);
+    assert.ok(legend.every(button => button.getAttribute("aria-disabled") !== "true"));
+  };
+  const card = parts(inline.box);
+  check(card, "Hide all", "true,true");
+  const pointer = { pointerId: 1, isPrimary: true, button: 0, clientX: 90, clientY: 50 };
+  card.canvas.fire("pointerdown", pointer);
+  card.canvas.fire("pointermove", { ...pointer, clientX: 140 });
+  assert.equal(card.overlay.hidden, false);
+  card.toggle.fire("click");
+  check(card, "Show all", "false,false");
+  assert.equal(card.overlay.hidden, true);
+  assert.equal(card.tooltip.hidden, true);
+  const hint = "All series hidden — click a legend item or Show all";
+  assert.equal(card.canvas.text.length, 1);
+  assert.equal(card.canvas.text[0].join("|"), [hint, 180, 115, 344].join("|"));
+  assert.equal(drawGraph(new Element(), [], String), null);
+  for (const event of ["pointerup", "pointerdown", "pointermove", "click", "dblclick"]) {
+    card.canvas.fire(event, pointer);
+  }
+  card.canvas.fire("keydown", { key: "ArrowRight" });
+  assert.equal(zooms.has(plot.zoomKey), false);
+  check(card, "Show all", "false,false");
+
+  card.legend[1].fire("click");
+  check(card, "Hide all", "false,true");
+  card.legend[1].fire("click");
+  check(card, "Show all", "false,false");
+  card.toggle.fire("click");
+  check(card, "Hide all", "true,true");
+
+  assert.equal(card.expand.className, "expand-chart");
+  card.toggle.fire("click");
+  card.expand.fire("click");
+  const dialog = parts(byId("inspector-content").children[0]);
+  check(dialog, "Show all", "false,false");
+  dialog.toggle.fire("click");
+  check(dialog, "Hide all", "true,true");
+  dialog.legend[0].fire("click");
+  byId("inspector").fire("close");
+  check(card, "Hide all", "false,true");
+}`, { assert, document, window, Element, clearTimeout, location: { hash: "" } });
+"""
+    result = subprocess.run([node, "-e", javascript, str(script)], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
 def test_provenance_routes_and_cli_for_four_named_runs(tmp_path, monkeypatch):
     labels = ["Scalar baseline", "Single-head HL-Gauss", "Dual-head HL-Gauss", "Dual-head with Clip-Higher"]
     runs = []
