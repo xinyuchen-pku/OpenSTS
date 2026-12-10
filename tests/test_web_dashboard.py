@@ -210,14 +210,17 @@ def test_static_assets_are_served_and_javascript_parses_when_node_is_available(t
     assert code == 200
     banned = ("sts", "spire", "slay the " "spire", "尖塔", "铁甲" "战士", "iron" "clad",
               "op." "gg", "5090", "pro6000", "/" "physis", "chen" "xinyu", "alpha" "defect", "baidu" "bce")
-    assert all(word not in body.decode().casefold() for word in banned)
-    assert "RL 训练中台" in body.decode()
-    assert get_json(dashboard, "/api/overview")["title"] == "RL 训练中台"
+    html = body.decode()
+    assert all(word not in html.replace("OpenSTS", "").casefold() for word in banned)
+    assert html.count("OpenSTS Training Hub") == 3
+    assert "Multi-Run Overview" in html and "A/B" not in html
+    assert 'href="/provenance.html">Provenance &amp; Settings</a>' in html
+    assert get_json(dashboard, "/api/overview")["title"] == "OpenSTS Training Hub"
     assets = Assets()
     assets.feed(body.decode())
     assert sorted(assets.urls) == ["app.js", "style.css"]
     assert assets.inspectors == ["inspector-title"]
-    assert assets.tabs == [(tab, f"#{tab}") for tab in ("compare", "train", "eval", "systems", "runs", "insights")]
+    assert assets.tabs == [(tab, f"#{tab}") for tab in ("compare", "train", "eval", "systems", "runs", "insights", "provenance")]
     for path, mime in (("app.js", "text/javascript"), ("style.css", "text/css")):
         code, headers, body = request(dashboard, f"/{path}")
         assert (code, headers.get_content_type()) == (200, mime)
@@ -227,6 +230,88 @@ def test_static_assets_are_served_and_javascript_parses_when_node_is_available(t
     if node:
         script = Path(server.__file__).parent / "static" / "app.js"
         subprocess.run([node, "--check", str(script)], check=True, capture_output=True)
+
+
+def test_provenance_routes_and_cli_for_four_named_runs(tmp_path, monkeypatch):
+    labels = ["Scalar baseline", "Single-head HL-Gauss", "Dual-head HL-Gauss", "Dual-head with Clip-Higher"]
+    runs = []
+    for index, name in enumerate(labels):
+        run = tmp_path / f"run-{index}"
+        run.mkdir()
+        (run / "config.json").write_text(json.dumps({"model": {"value_bins": 0 if index == 0 else 51},
+                                                      "clip_high": 0.28 if index == 3 else None}))
+        runs.append((name, run))
+    path = tmp_path / "archive.json"
+    supplied = {
+        "code_repositories": [{"name": "Training", "commit": "a1" * 20, "path": "."}],
+        "hyperparameters": [{"name": name, "config": {"clip_high": 0.28 if index == 3 else None}}
+                            for index, name in enumerate(labels)],
+        "jobs": [{"run": labels[-1], "job_id": "test-job", "phase": "train", "queue": "test",
+                  "gpu_type": "Test GPU", "gpu_count": 4, "wall_clock_seconds": 60, "throughput": "42 steps/s"}],
+        "reproduction_commands": [{"name": "Train", "command": "python -m opensts.cli train-sts2 --config train.json"}],
+        "changelog": [{"text": "Added the upper clip option", "source": "train.json"}],
+    }
+    path.write_text(json.dumps(supplied))
+    dashboard = None
+
+    class Listener:
+        def __init__(self, state, _host, port):
+            nonlocal dashboard
+            dashboard, self.server_port = state, port
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def serve_forever(self):
+            pass
+
+    monkeypatch.setattr(server, "make_server", Listener)
+    command = ["--experiment-dir", str(tmp_path), "--provenance", str(path)]
+    for name, directory in runs:
+        command += ["--arm", f"{name}={directory.name}"]
+    server.main(command)
+    overview = get_json(dashboard, "/api/overview")
+    assert [run["name"] for run in overview["arms"]] == labels
+    for route in ("/api/series", "/api/insights", "/api/runs"):
+        assert [run["name"] for run in get_json(dashboard, route)["arms"]] == labels
+    assert get_json(dashboard, "/api/provenance") == overview["provenance"] == supplied
+    for route in ("/provenance", "/provenance.html", "/settings"):
+        status, headers, body = request(dashboard, route)
+        assert (status, headers.get_content_type(), headers["Cache-Control"]) == (200, "text/html", "no-cache")
+        assert b'<a href="/" class="button">Back to OpenSTS Training Hub</a>' in body
+        assert b'id="provenance-archive"' in body
+    supplied["notes"] = ["Updated archive"]
+    path.write_text(json.dumps(supplied))
+    assert get_json(dashboard, "/api/provenance") == supplied
+    assert get_json(dashboard, "/api/overview")["provenance"] == supplied
+
+
+def test_provenance_fallback_uses_recorded_config_and_metadata(tmp_path):
+    (tmp_path / "run.json").write_text(json.dumps({
+        "config": {"clip_ratio": 0.2, "model": {"value_bins": 51}},
+        "provenance": {"code_repositories": [{"name": "Trainer", "commit": "bb" * 20}],
+                       "jobs": [{"job_id": "fixture-train", "phase": "train"}],
+                       "reproduction_commands": [{"name": "Train", "command": "python train.py"}]},
+    }))
+    dashboard = server.Dashboard(tmp_path, [("Distributional critic", tmp_path)])
+    archive = get_json(dashboard, "/api/provenance")
+    assert archive == get_json(dashboard, "/api/overview")["provenance"]
+    assert archive["hyperparameters"] == [{"name": "Distributional critic", "source": "run.json",
+                                          "config": {"clip_ratio": 0.2, "model": {"value_bins": 51}}}]
+    assert archive["code_repositories"] == [{"name": "Trainer", "commit": "bb" * 20}]
+    assert archive["jobs"] == [{"run": "Distributional critic", "job_id": "fixture-train", "phase": "train"}]
+    assert archive["reproduction_commands"] == [{"run": "Distributional critic", "name": "Train", "command": "python train.py"}]
+
+    archive_file = tmp_path / "archive.json"
+    archive_file.write_text("[]")
+    fallback = get_json(server.Dashboard(tmp_path, provenance_path=archive_file), "/api/provenance")
+    assert "could not be read as a JSON object" in fallback["notes"][0]
+    assert fallback["jobs"][0]["job_id"] == "fixture-train"
+    archive_file.write_text("{}")
+    assert get_json(server.Dashboard(tmp_path, provenance_path=archive_file), "/api/provenance") == {}
 
 
 def test_training_and_launcher_hardware_metrics(tmp_path):

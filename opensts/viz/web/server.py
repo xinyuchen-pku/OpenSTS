@@ -1,4 +1,20 @@
-"""Read-only training dashboard. Copy this file and static/ for standalone use."""
+"""Read-only training dashboard. Copy this file and static/ for standalone use.
+
+The optional provenance JSON accepts these top-level sections:
+
+* code_repositories: [{name, purpose, path, branch, commit, notes, source}]
+* hyperparameters: [{name, config, source}], where config is a settings object
+* jobs: [{run, phase, job_id, queue, queue_id, gpu_type, gpu_count, cpu,
+          node, created_at, started_at, ended_at, wall_clock_seconds,
+          throughput, metrics, source}]
+* reproduction_commands: [{run, name, command, source}]
+* changelog and notes: strings or [{text, source}] entries
+
+Use full Git commit SHAs, timestamps with time zones, seconds for durations,
+and include units in throughput and metric values. Without a separate file,
+the dashboard uses each run's saved config for hyperparameters and reads the
+other sections from the provenance object in its config or run manifest.
+"""
 
 from __future__ import annotations
 
@@ -21,7 +37,7 @@ import time
 from urllib.parse import parse_qs, urlsplit
 
 
-TITLE = "RL 训练中台"
+TITLE = "OpenSTS Training Hub"
 MILESTONES = (500_000_000, 1_000_000_000, 4_000_000_000)
 PHASES = ("t_collect", "t_prep", "t_ppo")
 ENCOUNTERS = tuple(f"act{act}_{kind}_win_rate" for act in (1, 2, 3) for kind in ("elite", "boss"))
@@ -1369,27 +1385,30 @@ class ArmRun:
                 return match
         return None
 
-    def run_details(self):
+    def run_metadata(self):
         config_path = self.path / "config.json"
-        manifest_path = self.path / "run.json"
-        manifest = read_object(manifest_path)
-        config = read_object(config_path)
+        manifest = read_object(self.path / "run.json")
+        if config_path.is_file():
+            return read_object(config_path), "config.json", manifest
+        return object_value(manifest.get("config")) or manifest, "run.json" if manifest else None, manifest
+
+    def run_details(self):
+        config, source, _ = self.run_metadata()
         checkpoints = [checkpoint_detail(self.path, entry, kind) for entry, kind in checkpoint_entries(self.path)]
         raw_files = {}
         for filename in (*LOGS, "status.json", "config.json", "run.json"):
             size = regular_size(self.path / filename)
             if size is not None:
                 raw_files[filename] = size
-        has_config = config_path.is_file()
-        return {"name": self.name, "config": config if has_config else object_value(manifest.get("config")) or manifest,
-                "config_source": "config.json" if has_config else "run.json" if manifest else None,
+        return {"name": self.name, "config": config, "config_source": source,
                 "checkpoint_count": len(checkpoints), "checkpoints": checkpoints, "raw_files": raw_files}
 
 
 class DashboardState:
-    def __init__(self, experiment_dir, arms=(), title=TITLE, catalog_media=None):
+    def __init__(self, experiment_dir, arms=(), title=TITLE, catalog_media=None, provenance_path=None):
         self.root, self.explicit_arms, self.title = Path(experiment_dir), tuple(arms), title
         self.catalog_media = load_media_catalog(catalog_media)
+        self.provenance_path = Path(provenance_path) if provenance_path is not None else None
         self.runs = {}
         self.lock = Lock()
 
@@ -1423,7 +1442,7 @@ class DashboardState:
             with self.lock:
                 arms = self.discover()
             return arms[index].detail(stream, version, step) if index < len(arms) else None
-        if path not in {"/api/overview", "/api/series", "/api/runs", "/api/paired", "/api/insights"}:
+        if path not in {"/api/overview", "/api/series", "/api/runs", "/api/paired", "/api/insights", "/api/provenance"}:
             return None
         if path == "/api/runs":
             with self.lock:
@@ -1431,6 +1450,8 @@ class DashboardState:
             return self.runs_payload(arms)
         with self.lock:
             arms = self.discover()
+            if path == "/api/provenance":
+                return self.provenance_payload(arms)
             if path == "/api/insights":
                 window = query_int(query, "window")
                 window = 5 if window is None else window
@@ -1440,7 +1461,8 @@ class DashboardState:
                 now = time.time()
                 summaries = [arm.overview(now) for arm in arms]
                 paired = comparison(arms[0].pair_input(), arms[1].pair_input()) if len(arms) >= 2 else None
-                return {"title": self.title, "updated_at": now, "arms": summaries, "comparison": paired}
+                return {"title": self.title, "updated_at": now, "arms": summaries, "comparison": paired,
+                        "provenance": self.provenance_payload(arms)}
             if path == "/api/paired":
                 selections = [(query_int(query, f"arm_{side}", required=True),
                                query_int(query, f"version_{side}"), query_int(query, f"step_{side}")) for side in ("a", "b")]
@@ -1467,6 +1489,33 @@ class DashboardState:
                 stream: {key: downsample(points, limit) for key, points in fields.items()}
                 for stream, fields in arm.chart_series.items()
             }} for arm in arms], "chart_point_fields": ["step", "value", "version", "elapsed_hours"]}
+
+    def provenance_payload(self, arms):
+        sections = ("code_repositories", "hyperparameters", "jobs", "reproduction_commands", "changelog", "notes")
+        archive = {key: [] for key in sections}
+        if self.provenance_path is not None:
+            try:
+                supplied = json.loads(self.provenance_path.read_bytes(),
+                                      parse_float=lambda value: number(float(value)), parse_constant=lambda _: None)
+                if isinstance(supplied, dict):
+                    return supplied
+            except (OSError, ValueError, RecursionError):
+                pass
+            archive["notes"].append("The supplied provenance file could not be read as a JSON object. Showing run records.")
+        for arm in arms:
+            config, source, manifest = arm.run_metadata()
+            recorded = object_value(manifest.get("provenance")) | object_value(config.get("provenance"))
+            if config:
+                settings = {key: value for key, value in config.items() if key != "provenance"}
+                archive["hyperparameters"].append({"name": arm.name, "config": settings, "source": source})
+            for key in sections:
+                if key == "hyperparameters":
+                    continue
+                entries = recorded.get(key)
+                if isinstance(entries, list):
+                    archive[key].extend({"run": arm.name, **entry} if key in ("jobs", "reproduction_commands")
+                                        and isinstance(entry, dict) else entry for entry in entries)
+        return archive
 
     @staticmethod
     def runs_payload(arms):
@@ -1501,6 +1550,7 @@ STATIC_FILES = {
     "/index.html": ("index.html", "text/html; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    **dict.fromkeys(("/provenance", "/provenance.html", "/settings"), ("provenance.html", "text/html; charset=utf-8")),
 }
 
 
@@ -1522,11 +1572,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.dashboard = dashboard
         super().__init__(*args, **kwargs)
 
-    def reply(self, status, content_type, body):
+    def reply(self, status, content_type, body, *, cache_control="no-store"):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache_control)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Security-Policy",
                          "default-src 'self'; img-src 'self' https: http:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
@@ -1541,7 +1591,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if request.path in STATIC_FILES:
             filename, content_type = STATIC_FILES[request.path]
             body = (Path(__file__).resolve().parent / "static" / filename).read_bytes()
-            self.reply(HTTPStatus.OK, content_type, body)
+            self.reply(HTTPStatus.OK, content_type, body,
+                       cache_control="no-cache" if filename == "provenance.html" else "no-store")
             return
         query = parse_qs(request.query, keep_blank_values=True)
         if request.path == "/api/export":
@@ -1564,7 +1615,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
         sources = self.dashboard.export_sources(arm, stream)
         if sources is None:
-            self.reply(HTTPStatus.NOT_FOUND, "application/json", b'{"error":"Arm or log not found"}')
+            self.reply(HTTPStatus.NOT_FOUND, "application/json", b'{"error":"Run or log not found"}')
             return
         paths, mixed = sources
         try:
@@ -1610,19 +1661,22 @@ def make_server(dashboard, host="127.0.0.1", port=8765):
     return ThreadingHTTPServer((host, port), partial(DashboardHandler, dashboard=dashboard))
 
 
-def create_server(experiment_dir, arms=(), title=TITLE, host="127.0.0.1", port=8765, catalog_media=None):
-    dashboard = DashboardState(experiment_dir, arms, title, catalog_media=catalog_media)
+def create_server(experiment_dir, arms=(), title=TITLE, host="127.0.0.1", port=8765, catalog_media=None,
+                  provenance_path=None):
+    dashboard = DashboardState(experiment_dir, arms, title, catalog_media=catalog_media, provenance_path=provenance_path)
     return make_server(dashboard, host, port)
 
 
 def main(argv=None):
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--experiment-dir", required=True, type=Path, help="Run directory or parent of arm directories")
-    parser.add_argument("--arm", action="append", default=[], metavar="NAME=PATH", help="Repeat in A/B order. Relative paths are under experiment-dir.")
+    parser.add_argument("--arm", action="append", default=[], metavar="NAME=PATH",
+                        help="Repeat once per run. Relative paths are under experiment-dir.")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", default=8765, type=int)
     parser.add_argument("--title", default=TITLE)
     parser.add_argument("--catalog-media", type=Path, help="Optional JSON media catalog for Insights")
+    parser.add_argument("--provenance", type=Path, help="Optional experiment provenance JSON file")
     args = parser.parse_args(argv)
     arms = {}
     for spec in args.arm:
@@ -1631,7 +1685,7 @@ def main(argv=None):
             parser.error("--arm requires a unique NAME=PATH")
         arms[name.strip()] = args.experiment_dir / Path(path)
     with create_server(args.experiment_dir, arms.items(), args.title, args.host, args.port,
-                       catalog_media=args.catalog_media) as server:
+                       catalog_media=args.catalog_media, provenance_path=args.provenance) as server:
         print(f"{args.title} · http://{args.host}:{server.server_port}", flush=True)
         try:
             server.serve_forever()

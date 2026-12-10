@@ -51,6 +51,7 @@ function strokeCurve(ctx, { curve, first, last }, values, axis, width, opacity) 
   ctx.strokeStyle = curve.color;
   ctx.globalAlpha = opacity;
   ctx.lineWidth = width;
+  ctx.setLineDash(curve.dash);
   ctx.beginPath();
   ctx.moveTo(xx(points[first].x), yy(value(first)));
   // Retain the first, last, and both extrema in each pixel column.
@@ -68,6 +69,7 @@ function strokeCurve(ctx, { curve, first, last }, values, axis, width, opacity) 
     start = end + 1;
   }
   ctx.stroke();
+  ctx.setLineDash([]);
 }
 
 function drawGraph(canvas, curves, format, bounds, zoom, weight) {
@@ -167,6 +169,7 @@ const pairedSelections = [null, null];
 let overview = { arms: [] };
 let records = { arms: [] };
 let runDetails = null;
+let provenanceDiffs = false;
 let insights = null;
 let insightsError = null;
 let plots = [];
@@ -193,16 +196,10 @@ function card(title, classes = "") {
   return box;
 }
 
-function armLabel(index) {
-  let letters = "";
-  for (let n = index + 1; n > 0; n = Math.floor((n - 1) / 26)) letters = String.fromCharCode(65 + (n - 1) % 26) + letters;
-  return `Arm ${letters}`;
-}
-
 const tone = index => `tone-${index % palette.length}`;
 const visibleArms = () => overview.arms.map((arm, index) => ({ arm, index })).filter(({arm}) => !hiddenArms.has(arm.name));
-const armName = (arm, index) => `${armLabel(index)} · ${arm.name}`;
-const markArm = index => el("span", armLabel(index), `arm-label ${tone(index)}`);
+const runName = index => overview.arms[index]?.name ?? `Run ${index + 1}`;
+const markArm = (index, name = runName(index)) => el("span", name, `arm-label ${tone(index)}`);
 const exportUrl = params => `/api/export?${new URLSearchParams(params)}`;
 const currentTab = () => Object.hasOwn(pages, location.hash.slice(1)) ? location.hash.slice(1) : "compare";
 
@@ -248,16 +245,15 @@ function table(root, title, headers, items, scroll = false) {
 function graph(section, id, title, source, definitions, format = decimal, options = {}) {
   const mode = options.axis ?? byId("axis").value;
   const [coordinate, axisLabel] = axes[mode];
-  const arms = Math.max(2, overview.arms.length);
+  const lineDashes = [[], [6, 3], [2, 3], [6, 3, 2, 3]];
   const curves = visibleArms().flatMap(({arm, index}) => {
     const data = records.arms.find(run => run.name === arm.name)?.chart_series ?? {};
     const fields = source === "eval" ? data.eval_ema ?? data.eval ?? {} : data[source] ?? {};
     const specs = typeof definitions === "function" ? definitions(fields) : definitions;
     return specs.map(([key, label], slot) => {
-      const colorIndex = (index + slot * arms) % palette.length;
       return {
-        id: JSON.stringify([arm.name, key]), label: `${armLabel(index)} · ${label}`,
-        color: palette[colorIndex], tone: tone(colorIndex),
+        id: JSON.stringify([arm.name, key]), label: `${arm.name} · ${label}`,
+        color: palette[index % palette.length], tone: tone(index), dash: lineDashes[slot % lineDashes.length],
         points: (fields[key] ?? []).flatMap(point => {
           const [step, y, version] = point;
           const x = point[coordinate];
@@ -337,7 +333,7 @@ function chartCard(plot, expanded = false) {
   const buttons = curves.map(curve => {
     const button = el("button");
     button.type = "button";
-    button.append(el("span", null, `line-swatch ${curve.tone}`), el("span", curve.label));
+    button.append(el("span", null, `line-swatch ${curve.tone}${curve.dash.length ? " dashed" : ""}`), el("span", curve.label));
     if (curve.points.length === 1) button.append(el("span", format(curve.points[0].y), "legend-value"));
     button.addEventListener("click", () => {
       if (button.getAttribute("aria-disabled") === "true") return;
@@ -634,7 +630,7 @@ function renderOverview() {
   byId("overview").replaceChildren(...tiles.map(([title, value, details], tileIndex) => {
     const box = el("article", null, "tile");
     box.append(el("h3", title));
-    const arms = tileIndex === 5 ? shown.filter(({arm, index}) => index === 1 || finite(arm.failure_restart_win_rate)) : shown;
+    const arms = tileIndex === 5 ? shown.filter(({arm}) => finite(arm.failure_restart_win_rate)) : shown;
     for (const {arm, index} of arms) {
       const item = el("div", null, `tile-run ${tone(index)}`);
       item.append(markArm(index), el("strong", value(arm)));
@@ -643,7 +639,7 @@ function renderOverview() {
         const meter = el("progress");
         meter.max = 100;
         meter.value = arm.progress_pct;
-        meter.setAttribute("aria-label", `${armLabel(index)} 训练进度`);
+        meter.setAttribute("aria-label", `${runName(index)} 训练进度`);
         item.append(meter);
       }
       box.append(item);
@@ -651,14 +647,14 @@ function renderOverview() {
     if (!arms.length) box.append(el("small", "暂无记录"));
     if (pairVisible && tileIndex === 2 && pair && finite(pair.win_rate_diff)) {
       const badge = deltaBadge(pp(pair.win_rate_diff), pair.win_rate_diff > 0);
-      badge.title = "共同种子通关率 · B − A";
+      badge.title = `共同种子通关率 · ${b.name} − ${a.name}`;
       box.append(badge);
     }
     const metric = { 2: ["floor_mean", "层"], 3: ["run_floor_mean", "层"], 4: ["t_ppo", "s"] }[tileIndex];
     if (pairVisible && metric && finite(a[metric[0]]) && finite(b[metric[0]])) {
       const [key, suffix] = metric, delta = b[key] - a[key];
       const badge = deltaBadge(`${signed(delta)} ${suffix}`, tileIndex !== 4 && delta > 0);
-      badge.title = tileIndex === 2 ? "独立评估平均层数 · B − A" : `${title} · B − A`;
+      badge.title = `${tileIndex === 2 ? "独立评估平均层数" : title} · ${b.name} − ${a.name}`;
       box.append(badge);
     }
     return box;
@@ -670,7 +666,7 @@ function renderCompare(root) {
   const both = [0, 1].every(index => visible.some(item => item.index === index));
   const a = overview.arms[0], b = overview.arms[1];
   charts(root, "评估与训练对比", [winChart, floorChart, trainFloor, throughput, stageTimes, valueEV, klChart]);
-  table(root, "各组最新记录", ["指标", ...visible.map(({arm, index}) => armName(arm, index)), ...(both ? ["B − A"] : [])],
+  table(root, "各组最新记录", ["指标", ...visible.map(({arm}) => arm.name), ...(both ? [`${b.name} − ${a.name}`] : [])],
     visible.length ? comparisonMetrics.map(([label, key, format, deltaFormat]) => {
       const cells = visible.map(({arm}) => format(arm[key]));
       if (!both) return [label, ...cells];
@@ -739,7 +735,7 @@ function entryButton(index, stream, row) {
   const label = finite(row.version) ? `v${row.version}` : `${number(row.step)} 步`;
   const button = el("button", label);
   button.type = "button";
-  button.setAttribute("aria-label", `${armLabel(index)} ${label} 原始记录`);
+  button.setAttribute("aria-label", `${runName(index)} ${label} 原始记录`);
   button.addEventListener("click", () => openDetail(index, stream, row.version, row.step, button));
   return button;
 }
@@ -765,7 +761,7 @@ async function openDetail(index, stream, version, step, trigger) {
   if (!expandedChart) detailTrigger = trigger;
   dialog.classList.remove("chart-inspector");
   byId("back-to-chart").hidden = !expandedChart;
-  byId("inspector-source").textContent = `${armLabel(index)} · ${streams[stream]}`;
+  byId("inspector-source").textContent = `${runName(index)} · ${streams[stream]}`;
   byId("inspector-title").textContent = finite(version) ? `版本 v${version}` : `累计 ${number(step)} 步`;
   root.replaceChildren(el("p", "正在读取原始记录", "empty"));
   if (!dialog.open) dialog.showModal();
@@ -813,7 +809,7 @@ function pairedEval(root, arms) {
     const arm = el("select"), version = el("select");
     arm.id = `pair-arm-${side}`;
     version.id = `pair-version-${side}`;
-    for (const item of entries) arm.add(new Option(armName(item.arm, item.index), item.arm.name));
+    for (const item of entries) arm.add(new Option(item.arm.name, item.arm.name));
     const fallback = entries[Math.min(side, entries.length - 1)]?.arm.name;
     arm.value = entries.some(item => item.arm.name === pairedSelections[side]?.arm) ? pairedSelections[side].arm : fallback ?? "";
     const armLabel = el("label", `${label}运行`), versionLabel = el("label", `${label}版本`);
@@ -1104,7 +1100,7 @@ function renderInsights(root) {
     const hasDetails = data.cards?.items?.length || data.cards?.screen_offered || data.relics?.items?.length ||
       data.relics?.screen_offered || data.events?.length || data.encounters?.length || data.deaths?.length ||
       Object.keys(data.deck_at ?? {}).length || Object.keys(data.rest ?? {}).length || Object.keys(data.shop ?? {}).length;
-    item.append(el("strong", armName(arm, index), `arm-label ${tone(index)}`));
+    item.append(el("strong", arm.name, `arm-label ${tone(index)}`));
     if (data.eval_count) {
       const version = finite(data.latest_eval_version) ? ` · 最新版本 v${number(data.latest_eval_version)}` : "";
       item.append(el("p", `汇总 ${number(data.eval_count)} 条评估记录${version}`, "muted"));
@@ -1115,8 +1111,8 @@ function renderInsights(root) {
   root.append(status);
   const a = arms.findIndex(({index}) => index === 0), b = arms.findIndex(({index}) => index === 1);
   const comparing = a >= 0 && b >= 0;
-  const columns = label => arms.map(({index}) => `${armLabel(index)} ${label}`);
-  const deltaColumns = comparing ? ["B − A 差值"] : [];
+  const columns = label => arms.map(({arm}) => `${arm.name} ${label}`);
+  const deltaColumns = comparing ? [`${arms[b].arm.name} − ${arms[a].arm.name}`] : [];
   const delta = (row, key) => {
     const left = row.values[a]?.[key], right = row.values[b]?.[key];
     return finite(left) && finite(right) ? right - left : null;
@@ -1149,7 +1145,7 @@ function renderInsights(root) {
   ]), empty);
   const encounterHead = insightSort(encounterTable.box, "encounters", encounterSort, [
     ["hardest", "胜率从低到高（最难）"], ["easiest", "胜率从高到低"], ["count", "按场次"],
-    ...(comparing ? [["delta", "按 A − B 胜率差"]] : []),
+    ...(comparing ? [["delta", "按胜率差"]] : []),
   ]);
   const roomControls = el("div", null, "insight-room-pills");
   roomControls.setAttribute("role", "group");
@@ -1199,9 +1195,9 @@ function renderInsights(root) {
         arms[i].index, item?.rate, `${number(item?.picked)} / ${number(item?.offered)}`)),
       ...deltaCells(row, "rate"), ...perAct.map(i => {
         const group = el("div", null, "insight-act-rate");
-        arms.forEach(({index}, j) => {
+        arms.forEach(({arm, index}, j) => {
           const item = row.values[j] && pick(row.values[j], i);
-          const line = el("span", `${armLabel(index)} ${percent(item?.rate)}`, `arm-label ${tone(index)}`);
+          const line = el("span", `${arm.name} ${percent(item?.rate)}`, `arm-label ${tone(index)}`);
           if (item?.offered) line.title = `${number(item.picked)} 次抓取 / ${number(item.offered)} 次出现`;
           group.append(line);
         });
@@ -1209,18 +1205,18 @@ function renderInsights(root) {
       }),
     ]), empty);
     if (field === "cards") insightSort(grid.box, "cards", sort, [
-      ["offered", "按出现次数"], ["rate", "按抓率"], ...(comparing ? [["delta", "按 B − A 抓率差"]] : []),
+      ["offered", "按出现次数"], ["rate", "按抓率"], ...(comparing ? [["delta", "按抓率差"]] : []),
     ]);
     if (field === "events") return;
     const summary = el("div", null, "insight-screens");
-    for (const {index, data} of arms) {
+    for (const {arm, index, data} of arms) {
       const stats = data[field];
       const offered = act ? stats?.acts_screen_offered?.[act - 1] : stats?.screen_offered;
       const skipped = act ? stats?.acts_screen_skipped?.[act - 1] : stats?.screen_skipped;
       const label = field === "cards" ? "选牌界面" : "遗物界面";
       const text = offered ? `${label} ${number(offered)} 次 · 跳过率 ${percent(insightRate(skipped, offered))}` : `暂无${label}记录`;
       const chip = el("div", null, "insight-screen");
-      chip.append(markArm(index), el("span", text));
+      chip.append(markArm(index, arm.name), el("span", text));
       summary.append(chip);
     }
     grid.box.querySelector(".table-wrap").before(summary);
@@ -1244,7 +1240,7 @@ function renderInsights(root) {
         ? insightBar(arms[i].index, item.fraction, `${number(item.count)} 次`) : "—")]), act && !items.length ? "该幕暂无分幕选择记录" : empty);
   }
   offers("events", "事件选项选择率排行", "事件 / 选项", "选 / 见");
-  const deckTable = table(root, "各幕构筑与资源概览", ["幕", "指标", ...arms.map(({index}) => armLabel(index))], []);
+  const deckTable = table(root, "各幕构筑与资源概览", ["幕", "指标", ...arms.map(({arm}) => arm.name)], []);
   const deckRows = insightActs.filter(i => !act || i === act).flatMap(i => {
     const stats = arms.map(({data}) => data.deck_at?.[`act${i}`]);
     if (!stats.some(Boolean)) return [];
@@ -1296,9 +1292,157 @@ function configEntries(config, prefix = "", result = new Map()) {
     const path = prefix ? `${prefix}.${key}` : key;
     if (value && !Array.isArray(value) && typeof value === "object" && Object.keys(value).length) {
       configEntries(value, path, result);
-    } else result.set(path, JSON.stringify(value));
+    } else result.set(path, JSON.stringify(value, (_, item) => item && typeof item === "object" && !Array.isArray(item)
+      ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]])) : item));
   }
   return result;
+}
+
+function configMatrix(configs) {
+  const entries = configs.map(config => configEntries(config));
+  const keys = [...new Set(entries.flatMap(config => [...config.keys()]))].sort();
+  return keys.map(key => {
+    const values = entries.map(config => config.get(key));
+    return { key, values, equal: new Set(values).size === 1 };
+  }).sort((a, b) => Number(a.equal) - Number(b.equal));
+}
+
+const archiveEntries = value => Array.isArray(value) ? value : [];
+const archiveRecords = value => archiveEntries(value).filter(item => item && typeof item === "object" && !Array.isArray(item));
+
+function copyControl(text, label) {
+  const group = el("span", null, "copy-control");
+  const button = el("button", "Copy", "copy-button");
+  const status = el("span", null, "copy-status");
+  button.type = "button";
+  button.setAttribute("aria-label", `Copy ${label}`);
+  status.setAttribute("role", "status");
+  button.addEventListener("click", async () => {
+    let copied = false;
+    try {
+      await navigator.clipboard.writeText(text);
+      copied = true;
+    } catch {
+      const field = el("textarea");
+      field.className = "sr-only";
+      field.value = text;
+      field.readOnly = true;
+      group.append(field);
+      field.select();
+      try {
+        copied = document.execCommand("copy");
+      } catch {
+        copied = false;
+      } finally {
+        field.remove();
+        button.focus();
+      }
+    }
+    status.textContent = copied ? "Copied" : "Select the text to copy it";
+  });
+  group.append(button, status);
+  return group;
+}
+
+function renderArchive(root, archive) {
+  root.classList.add("archive");
+  const repositories = archiveRecords(archive.code_repositories);
+  const repoTable = table(root, "Code Repositories", ["Module", "Purpose", "Path", "Branch", "Git commit SHA", "Notes", "Source"],
+    repositories.map(repo => {
+      const commit = el("div", null, "commit");
+      if (typeof repo.commit === "string" && /^[a-f0-9]{40}$/i.test(repo.commit)) {
+        commit.append(el("code", repo.commit), copyControl(repo.commit, `${repo.name ?? "repository"} Git commit SHA`));
+      } else commit.textContent = "Full commit SHA missing";
+      return [...[repo.name, repo.purpose, repo.path, repo.branch].map(seedText), commit,
+        ...[repo.notes, repo.source].map(seedText)];
+    }));
+  if (!repositories.length) repoTable.setRows([], "No code repository records were supplied.");
+
+  const groups = archiveRecords(archive.hyperparameters).filter(item => item.name && item.config &&
+    typeof item.config === "object" && !Array.isArray(item.config));
+  const matrix = configMatrix(groups.map(item => item.config));
+  const comparison = table(root, "Hyperparameter Comparison Matrix", ["Setting", ...groups.map(item => item.name)], [], true);
+  const label = el("label", null, "diff-toggle");
+  const toggle = el("input");
+  toggle.type = "checkbox";
+  toggle.id = "provenance-diffs";
+  toggle.disabled = groups.length < 2;
+  toggle.checked = provenanceDiffs && !toggle.disabled;
+  label.append(toggle, "Show diffs only");
+  comparison.box.querySelector("h3").after(label);
+  function updateMatrix() {
+    const rows = matrix.filter(row => !toggle.checked || !row.equal);
+    comparison.setRows(rows.map(({key, values}) => [key, ...values]),
+      toggle.checked && matrix.length ? "All recorded settings match." : "No hyperparameter records were supplied.");
+  }
+  if (groups.some(item => item.source)) {
+    const sources = groups.filter(item => item.source).map(item => `${item.name} · ${item.source}`);
+    comparison.box.append(el("p", sources.join("  /  "), "muted"));
+  }
+  toggle.addEventListener("change", () => {
+    provenanceDiffs = toggle.checked;
+    updateMatrix();
+  });
+  updateMatrix();
+
+  const jobs = archiveRecords(archive.jobs);
+  const ledger = table(root, "Training / Eval Resource & Job Ledger", ["Run", "Phase", "Job ID", "Queue", "Queue ID",
+    "GPU type", "GPU count", "CPU", "Node", "Created", "Started", "Ended", "Wall clock (s)", "Throughput", "Metrics", "Source"],
+    jobs.map(job => [job.run, job.phase, job.job_id, job.queue, job.queue_id, job.gpu_type, job.gpu_count, job.cpu,
+      job.node, job.created_at, job.started_at, job.ended_at, job.wall_clock_seconds, job.throughput,
+      job.metrics, job.source].map(seedText)), true);
+  if (!jobs.length) ledger.setRows([], "No platform job records were supplied.");
+
+  const playbook = card("End-to-End Reproduction Commands");
+  const commands = archiveRecords(archive.reproduction_commands).filter(entry => typeof entry.command === "string" && entry.command.trim());
+  for (const entry of commands) {
+    const block = el("div", null, "command-block");
+    const head = el("div", null, "command-head");
+    const name = [entry.run, entry.name].filter(Boolean).join(" · ") || "Command";
+    head.append(el("h4", name), copyControl(entry.command, name));
+    const command = el("pre");
+    command.tabIndex = 0;
+    command.append(el("code", entry.command));
+    block.append(head, command);
+    if (entry.source) block.append(el("p", seedText(entry.source), "muted"));
+    playbook.append(block);
+  }
+  if (!commands.length) playbook.append(el("p", "No reproduction commands were supplied.", "empty"));
+  root.append(playbook);
+
+  const notes = card("Changelog / Notes");
+  for (const [title, entries] of [["Changelog", archive.changelog], ["Notes", archive.notes]]) {
+    const list = el("ul");
+    for (const entry of archiveEntries(entries)) {
+      const text = typeof entry === "string" ? entry : entry?.text;
+      if (!text) continue;
+      const item = el("li", text);
+      if (entry?.source) item.append(el("small", seedText(entry.source)));
+      list.append(item);
+    }
+    if (list.childElementCount) notes.append(el("h4", title), list);
+  }
+  if (notes.childElementCount === 1) notes.append(el("p", "No changes or limitations were recorded.", "empty"));
+  root.append(notes);
+}
+
+function renderProvenance(root) {
+  if (overview.provenance) renderArchive(root, overview.provenance);
+  else root.append(el("p", overview.updated_at ? "No experiment archive was supplied." : "Loading experiment records…", "empty"));
+}
+
+async function loadArchivePage(root) {
+  try {
+    const archive = await api("provenance").catch(async () => (await api("overview")).provenance);
+    if (!archive) {
+      root.replaceChildren(el("p", "No experiment archive was supplied.", "empty"));
+      return;
+    }
+    root.replaceChildren();
+    renderArchive(root, archive);
+  } catch {
+    root.replaceChildren(el("p", "Could not load the experiment archive.", "empty"));
+  }
 }
 
 function formatBytes(bytes) {
@@ -1323,17 +1467,12 @@ function renderRuns(root) {
     return details ? [{arm, index, details}] : [];
   });
   table(root, "运行状态", ["运行", "原始状态", "当前版本", "累计入训步数", "已运行", "预计剩余", "最后活动", "配置来源", "设备", "模型形状"],
-    arms.map(({arm, index, details}) => [armName(arm, index), arm.recorded_state ?? arm.status,
+    arms.map(({arm, details}) => [arm.name, arm.recorded_state ?? arm.status,
       finite(arm.version) ? `v${arm.version}` : "—", number(arm.step), duration(arm.elapsed_seconds), duration(arm.eta_seconds),
       clock(arm.last_activity_at), details.config_source, arm.devices.map(seedText).join(", ") || unit(arm.num_gpus, "GPU"), modelLabel(arm.model_shape) || "—"]));
-  const configs = arms.map(({details}) => configEntries(details.config));
-  const keys = [...new Set(configs.flatMap(config => [...config.keys()]))].sort();
-  const differences = keys.map(key => {
-    const values = configs.map(config => config.get(key));
-    return { key, values, equal: new Set(values).size === 1 };
-  }).sort((a, b) => Number(a.equal) - Number(b.equal));
+  const differences = configMatrix(arms.map(({details}) => details.config));
   const multiple = arms.length > 1;
-  table(root, "配置对照", ["参数", ...arms.map(({arm, index}) => armName(arm, index)), ...(multiple ? ["比较"] : [])],
+  table(root, "配置对照", ["参数", ...arms.map(({arm}) => arm.name), ...(multiple ? ["比较"] : [])],
     differences.map(({key, values, equal}) => [key, ...values, ...(multiple ? [el("span", equal ? "一致" : "有差异", equal ? "" : "compare-delta")] : [])]), true);
   const checkpoints = arms.flatMap(({index, details}) => details.checkpoints.map(checkpoint => {
     let path = checkpoint.path;
@@ -1349,11 +1488,11 @@ function renderRuns(root) {
   const raw = table(root, "原始日志", ["运行", "文件", "大小"], arms.flatMap(({index, details}) => Object.entries(details.raw_files)
     .map(([file, bytes]) => [markArm(index), file, formatBytes(bytes)])));
   const downloads = el("div", null, "downloads");
-  for (const {arm, index, details} of arms) {
+  for (const {arm, details} of arms) {
     for (const [stream, label] of Object.entries(streams)) {
       if (!Object.hasOwn(details.raw_files, `${stream}.jsonl`) && !Object.hasOwn(details.raw_files, "events.jsonl")
         && !Object.hasOwn(details.raw_files, "telemetry.jsonl")) continue;
-      const link = el("a", `${armLabel(index)} ${label} JSONL`, "button");
+      const link = el("a", `${arm.name} ${label} JSONL`, "button");
       link.href = exportUrl({ arm: arm.name, stream });
       link.download = "";
       downloads.append(link);
@@ -1368,11 +1507,11 @@ function renderHeader() {
   const failed = overview.arms.some(arm => /^(failed|error)$/i.test(arm.recorded_state ?? arm.status));
   status.dataset.state = running ? "training" : failed ? "failed" : overview.arms.some(arm => arm.activity_stale) ? "stalled" : "idle";
   status.textContent = running ? `${running} 组训练中` : overview.arms.some(arm => arm.status === "Starting") ? "等待训练记录" : "当前无训练更新";
-  status.title = overview.arms.map((arm, index) => `${armLabel(index)} · ${arm.recorded_state ?? arm.status}`).join(" / ");
+  status.title = overview.arms.map(arm => `${arm.name} · ${arm.recorded_state ?? arm.status}`).join(" / ");
   byId("title").textContent = overview.title;
   document.title = overview.title;
   byId("connected").textContent = `最后刷新 ${clock(overview.updated_at)}`;
-  byId("run-profile").textContent = overview.arms.map((arm, index) => [armName(arm, index),
+  byId("run-profile").textContent = overview.arms.map(arm => [arm.name,
     arm.devices.map(seedText).join(", ") || (finite(arm.num_gpus) ? `${arm.num_gpus} GPU` : ""), modelLabel(arm.model_shape)]
     .filter(Boolean).join(" · ")).join("  /  ");
 }
@@ -1385,13 +1524,13 @@ function updateExport() {
 function updateArms() {
   const selected = byId("export-arm");
   const previous = selected.value;
-  selected.replaceChildren(...overview.arms.map((arm, index) => new Option(armName(arm, index), arm.name)));
+  selected.replaceChildren(...overview.arms.map(arm => new Option(arm.name, arm.name)));
   if ([...selected.options].some(option => option.value === previous)) selected.value = previous;
   updateExport();
   const pillGroup = byId("arm-pills");
   const focused = pillGroup.contains(document.activeElement) ? document.activeElement.id : null;
   pillGroup.replaceChildren(...overview.arms.map((arm, index) => {
-    const button = el("button", armName(arm, index), tone(index));
+    const button = el("button", arm.name, tone(index));
     button.type = "button";
     button.id = `arm-pill-${index}`;
     button.setAttribute("aria-pressed", String(!hiddenArms.has(arm.name)));
@@ -1408,6 +1547,7 @@ function updateArms() {
 
 const views = {
   compare: renderCompare, train: renderTrain, eval: renderEval, systems: renderSystems, runs: renderRuns, insights: renderInsights,
+  provenance: renderProvenance,
 };
 
 function renderPage() {
@@ -1420,15 +1560,20 @@ function renderPage() {
     if (name === tab) link.setAttribute("aria-current", "page"); else link.removeAttribute("aria-current");
   }
   byId("view-name").textContent = pages[tab].firstChild.textContent.trim();
-  byId("coverage").textContent = pages[tab].querySelector("span").textContent;
-  const hasCharts = tab !== "runs" && tab !== "insights";
+  const coverage = byId("coverage");
+  coverage.textContent = pages[tab].querySelector("span")?.textContent ?? "";
+  coverage.hidden = !coverage.textContent;
+  const isArchive = tab === "provenance";
+  const hasCharts = !isArchive && tab !== "runs" && tab !== "insights";
+  byId("dashboard-controls").hidden = byId("overview").hidden = byId("arm-pills").hidden = isArchive;
   byId("search-label").hidden = byId("axis-label").hidden = byId("smoothing-control").hidden = !hasCharts;
   byId("insights-controls").hidden = tab !== "insights";
   plots = [];
   pairRequest++;
   pendingPage = false;
   root.replaceChildren();
-  if (overview.arms.length || tab === "insights") views[tab](root);
+  root.classList.toggle("archive", isArchive);
+  if (overview.arms.length || tab === "insights" || isArchive) views[tab](root);
   else root.append(el("p", "等待运行记录", "empty"));
   const feedback = el("p", "没有符合搜索条件的图表", "empty");
   feedback.id = "chart-search-feedback";
@@ -1457,7 +1602,7 @@ async function refresh() {
     const windowSize = Number(byId("insights-window").value);
     const [summary, series, details, insightResult] = await Promise.allSettled([
       api("overview"),
-      tab === "runs" || tab === "insights" ? null : api("series", { max_points: 1600 }),
+      ["runs", "insights", "provenance"].includes(tab) ? null : api("series", { max_points: 1600 }),
       tab === "runs" ? api("runs") : null,
       tab === "insights" ? api("insights", { window: windowSize }) : null,
     ]);
@@ -1495,58 +1640,64 @@ async function refresh() {
   }
 }
 
-window.addEventListener("hashchange", () => {
-  byId("chart-filter").value = "";
-  const stream = tabStreams[currentTab()];
-  if (stream) byId("export-stream").value = stream;
-  updateExport();
-  renderPage();
-  refresh();
-});
 function redrawCharts() {
   filterPlots();
   if (expandedChart?.box.isConnected) expandedChart.draw();
 }
 
-window.addEventListener("resize", redrawCharts);
-window.addEventListener("resize", hideMediaPopover);
-window.addEventListener("scroll", hideMediaPopover, { capture: true, passive: true });
-document.addEventListener("keydown", event => { if (event.key === "Escape") hideMediaPopover(); });
-byId("axis").addEventListener("change", renderPage);
-byId("chart-filter").addEventListener("input", filterPlots);
-byId("insights-window").addEventListener("change", () => {
-  insightsError = null;
+function bindDashboard() {
+  window.addEventListener("hashchange", () => {
+    byId("chart-filter").value = "";
+    const stream = tabStreams[currentTab()];
+    if (stream) byId("export-stream").value = stream;
+    updateExport();
+    renderPage();
+    refresh();
+  });
+  window.addEventListener("resize", redrawCharts);
+  window.addEventListener("resize", hideMediaPopover);
+  window.addEventListener("scroll", hideMediaPopover, { capture: true, passive: true });
+  document.addEventListener("keydown", event => { if (event.key === "Escape") hideMediaPopover(); });
+  byId("axis").addEventListener("change", renderPage);
+  byId("chart-filter").addEventListener("input", filterPlots);
+  byId("insights-window").addEventListener("change", () => {
+    insightsError = null;
+    renderPage();
+    refresh();
+  });
+  byId("insights-act").addEventListener("change", renderPage);
+  byId("insights-search").addEventListener("input", renderPage);
+  byId("smoothing").addEventListener("input", event => {
+    byId("smoothing-value").value = Number(event.target.value).toFixed(2);
+    redrawCharts();
+  });
+  byId("export-arm").addEventListener("change", updateExport);
+  byId("export-stream").addEventListener("change", updateExport);
+  byId("refresh").addEventListener("change", () => { if (Number(byId("refresh").value)) refresh(); else clearTimeout(timer); });
+  byId("content").addEventListener("focusout", () => requestAnimationFrame(() => {
+    if (pendingPage && !byId("content").contains(document.activeElement) && !byId("inspector").open) renderPage();
+  }));
+  byId("close-detail").addEventListener("click", () => byId("inspector").close());
+  byId("back-to-chart").addEventListener("click", () => openChart(expandedChart.plot, detailTrigger));
+  byId("inspector").addEventListener("close", () => {
+    inspectorRequest++;
+    const trigger = detailTrigger;
+    detailTrigger = null;
+    if (expandedChart) {
+      expandedChart = null;
+      byId("inspector").classList.remove("chart-inspector");
+      byId("inspector-content").replaceChildren();
+      filterPlots();
+    }
+    if (trigger?.isConnected) trigger.focus({ preventScroll: true });
+    else if (pendingPage) renderPage();
+  });
+  if (tabStreams[currentTab()]) byId("export-stream").value = tabStreams[currentTab()];
+  updateExport();
   renderPage();
   refresh();
-});
-byId("insights-act").addEventListener("change", renderPage);
-byId("insights-search").addEventListener("input", renderPage);
-byId("smoothing").addEventListener("input", event => {
-  byId("smoothing-value").value = Number(event.target.value).toFixed(2);
-  redrawCharts();
-});
-byId("export-arm").addEventListener("change", updateExport);
-byId("export-stream").addEventListener("change", updateExport);
-byId("refresh").addEventListener("change", () => { if (Number(byId("refresh").value)) refresh(); else clearTimeout(timer); });
-byId("content").addEventListener("focusout", () => requestAnimationFrame(() => {
-  if (pendingPage && !byId("content").contains(document.activeElement) && !byId("inspector").open) renderPage();
-}));
-byId("close-detail").addEventListener("click", () => byId("inspector").close());
-byId("back-to-chart").addEventListener("click", () => openChart(expandedChart.plot, detailTrigger));
-byId("inspector").addEventListener("close", () => {
-  inspectorRequest++;
-  const trigger = detailTrigger;
-  detailTrigger = null;
-  if (expandedChart) {
-    expandedChart = null;
-    byId("inspector").classList.remove("chart-inspector");
-    byId("inspector-content").replaceChildren();
-    filterPlots();
-  }
-  if (trigger?.isConnected) trigger.focus({ preventScroll: true });
-  else if (pendingPage) renderPage();
-});
-if (tabStreams[currentTab()]) byId("export-stream").value = tabStreams[currentTab()];
-updateExport();
-renderPage();
-refresh();
+}
+
+const archiveRoot = byId("provenance-archive");
+if (archiveRoot) loadArchivePage(archiveRoot);
+else bindDashboard();

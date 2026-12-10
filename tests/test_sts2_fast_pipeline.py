@@ -241,8 +241,9 @@ def test_train_cli_and_dashboard(runtime, tmp_path, overlap):
         "overlap_collect": overlap,
         "failure_restart_frac": 0.25, "worker_timeout": 15, "eval_every_s": 0, "eval_runs": 48,
         "model": {"vocab_size": 128, "d_model": 16, "n_layers": 1, "n_heads": 2, "max_tokens": 8, "max_actions": 4}}))
-    result = subprocess.run([sys.executable, "-m", "opensts.cli", "train-sts2", "--config", str(config)],
-                            capture_output=True, text=True, timeout=45)
+    result = subprocess.run([sys.executable, "-m", "opensts.cli", "train-sts2", "--config", str(config),
+                             "--clip-high", "0.28", "--value-bins", "51", "--value-min", "-4",
+                             "--value-max", "8", "--value-sigma", "0.25"], capture_output=True, text=True, timeout=45)
     assert result.returncode == 0, result.stdout + result.stderr
     logs = [json.loads(line) for line in (run / "metrics.jsonl").read_text().splitlines()]
     assert [row["total_steps"] for row in logs] == [64 * v for v in range(1, versions + 1)]
@@ -263,7 +264,10 @@ def test_train_cli_and_dashboard(runtime, tmp_path, overlap):
     assert evaluation["reach_act3"] == 0
     assert evaluation["floor_median"] == evaluation["floor_p90"] == evaluation["floor_max"] == 11
     assert json.loads((run / "status.json").read_text())["state"] == "completed"
-    assert json.loads((run / "config.json").read_text())["per_device_minibatch"] == 16
+    recorded = json.loads((run / "config.json").read_text())
+    assert recorded["per_device_minibatch"] == 16
+    assert recorded["clip_high"] == 0.28
+    assert [recorded["model"][key] for key in ("value_bins", "value_min", "value_max", "value_sigma")] == [51, -4, 8, .25]
     files = sorted((run / "checkpoints").glob("*.pt"))
     assert [file.name for file in files] == [f"ckpt-v{v:06d}.pt" for v in range(1, versions + 1)]
     assert all(torch.load(file, weights_only=True)["optimizer"]["muon"]["state"] for file in files)
@@ -459,8 +463,8 @@ def rollout_arrays(model, count):
             rollout_fields(model.max_tokens, model.max_actions).items()}
 
 
-@pytest.mark.parametrize("act_offset, act2, act3", [(0, 5, 2), (1, 4, 1)])
-def test_episode_summaries_handle_both_act_numberings(tmp_path, monkeypatch, act_offset, act2, act3):
+@pytest.mark.parametrize("act_offset, train_reach, eval_reach", [(0, (5, 2), (5, 2)), (1, (4, 1), (7, 4))])
+def test_episode_summaries_handle_both_act_numberings(tmp_path, monkeypatch, act_offset, train_reach, eval_reach):
     from opensts.trainers import fast_ddp_trainer as trainer
 
     acts = np.array([0, 0, 0, 1, 1, 1, 2]) + act_offset
@@ -474,8 +478,7 @@ def test_episode_summaries_handle_both_act_numberings(tmp_path, monkeypatch, act
     rows["floor"][:] = floors + [51]
     stats = collect_statistics([(rows, runs + 1, 1, 0)], device, 0)
     assert type(stats["run_episodes"]) is int and stats["run_episodes"] == runs
-    assert stats["run_reach_act2"] == act2 / runs
-    assert stats["run_reach_act3"] == act3 / runs
+    assert (stats["run_reach_act2"], stats["run_reach_act3"]) == tuple(count / runs for count in train_reach)
     assert stats["run_floor_max"] == 35
     assert stats["floor_p90"] == pytest.approx(34.4)
     rows["run_end"][:] = False
@@ -497,14 +500,40 @@ def test_episode_summaries_handle_both_act_numberings(tmp_path, monkeypatch, act
     ema = SimpleNamespace(average_parameters=lambda _: nullcontext())
     evaluation = evaluate(model, ema, None, config, device, False, 2, 64)
     assert evaluation["runs"] == runs and evaluation["stuck"] == 1
-    assert evaluation["reach_act2"] == act2 / runs
-    assert evaluation["reach_act3"] == act3 / runs
+    # Eval treats act 1 at floor 18 or act 2 at floor 35 as zero-indexed, even in an ambiguous trace.
+    assert (evaluation["reach_act2"], evaluation["reach_act3"]) == tuple(count / runs for count in eval_reach)
     assert evaluation["reach_act1_boss"] == 6 / runs
     assert evaluation["reach_act2_boss"] == 3 / runs
     assert evaluation["floor_median"] == 18
     assert evaluation["floor_p90"] == pytest.approx(34.4)
     assert evaluation["floor_max"] == 35
     assert [row["act"] for row in evaluation["seed_results"]] == acts.tolist()
+
+
+@pytest.mark.parametrize("observations, expected", [
+    ([(1, 18), (1, 27), (2, 37)], (1.0, 1 / 3)),
+    ([(1, 17), (2, 35), (2, 40)], (1.0, 2 / 3)),
+    ([(1, 17), (2, 30), (3, 35)], (2 / 3, 1 / 3)),
+])
+def test_evaluation_act_numbering_when_no_episode_ends_in_act_zero(tmp_path, monkeypatch, observations, expected):
+    from opensts.trainers import fast_ddp_trainer as trainer
+
+    config = FastSTS2Config(str(tmp_path), eval_runs=len(observations), eval_envs=len(observations))
+    frames = {}
+    for seed, (act, floor) in zip(config.seeds, observations, strict=True):
+        obs = parse_sts2_frame(bytearray(frame(23, terminal=True)))
+        obs.header[6:8] = act, floor
+        frames[seed] = obs
+
+    def exchange(requests):
+        return {lane: frames[args["seed"]] for lane, (_, args) in requests.items()}
+
+    monkeypatch.setattr(trainer, "STS2PipelinedVecEnv", lambda *_: nullcontext(SimpleNamespace(exchange=exchange)))
+    model = Mock(return_value=SimpleNamespace(logits=torch.zeros(config.eval_envs, 1)))
+    ema = SimpleNamespace(average_parameters=lambda _: nullcontext())
+    result = evaluate(model, ema, None, config, torch.device("cpu"), False, 0, 0)
+    assert result["runs"] == len(observations)
+    assert (result["reach_act2"], result["reach_act3"]) == expected
 
 
 @pytest.mark.parametrize("last_floor, p90", [(35, 31.6), (60, 51.6)])
@@ -1198,6 +1227,120 @@ def test_reproduction_cli_preset_and_explicit_overrides(runtime, tmp_path, monke
     assert override.actor_settings(0).act2_elite_share == 0.25
     assert override.actor_binary.allow_checkpoints and override.actor_binary.snapshots
     assert (override.actor_settings(0).failure_fraction, override.actor_settings(0).pool_size) == (0.2, 256)
+
+
+@pytest.mark.parametrize("reproduction", [False, True])
+def test_value_distribution_cli_defaults_and_overrides(runtime, tmp_path, monkeypatch, reproduction):
+    from opensts.cli import main
+    from opensts.trainers import sts2_cli
+
+    trainer = Mock()
+    monkeypatch.setattr(sts2_cli, "FastSTS2Trainer", trainer)
+    command = ["train-sts2", "--runtime-manifest", str(runtime[0]), "--run-dir", str(tmp_path)]
+    if reproduction:
+        command.append("--reproduction")
+    assert main(command) == 0
+    config = trainer.call_args.args[0]
+    assert config.clip_high is None
+    assert (config.model.value_bins, config.model.value_min, config.model.value_max, config.model.value_sigma) == (
+        0, -5.0, 5.0, 0.1)
+    source = tmp_path / "input.json"
+    source.write_text(json.dumps({"clip_high": 0.25, "model": {
+        "value_bins": 11, "value_min": -3.0, "value_max": 7.0, "value_sigma": 0.3}}))
+    assert main([*command, "--config", str(source), "--dual-value-heads", "--clip-high", "0.28",
+                 "--value-bins", "51", "--value-min", "-8", "--value-max", "9", "--value-sigma", "0.2"]) == 0
+    config = trainer.call_args.args[0]
+    assert config.model.dual_value_heads and config.clip_high == 0.28
+    assert (config.model.value_bins, config.model.value_min, config.model.value_max, config.model.value_sigma) == (
+        51, -8.0, 9.0, 0.2)
+    assert main([*command, "--config", str(source), "--value-bins", "0"]) == 0
+    config = trainer.call_args.args[0]
+    assert config.clip_high == 0.25
+    assert (config.model.value_bins, config.model.value_min, config.model.value_max, config.model.value_sigma) == (
+        0, -3.0, 7.0, 0.3)
+
+
+@pytest.mark.parametrize("clip_high", [0, -0.1, float("nan"), float("inf"), 10.0, True])
+def test_clip_high_rejects_invalid_values(tmp_path, clip_high):
+    with pytest.raises(ValueError, match="clip_high"):
+        FastSTS2Config(str(tmp_path), clip_high=clip_high)
+
+
+@pytest.mark.parametrize("clip_high, upper, expected_clipped", [(None, 1.2, 5), (0.28, 1.28, 4)])
+def test_masked_ppo_uses_asymmetric_clipping_for_loss_and_fraction(tmp_path, clip_high, upper, expected_clipped):
+    config = FastSTS2Config(str(tmp_path), clip_high=clip_high, value_coef=0, entropy_coef=0)
+    ratio = torch.tensor([0.75, 0.9, 1.24, 1.4, 1.4, 0.75, 1.4], dtype=torch.float64)
+    advantage = torch.tensor([-1., -1., 1., 1., -1., 1., 1.], dtype=ratio.dtype)
+    valid = torch.tensor([True] * 6 + [False])
+    output = STS2PolicyOutput(torch.zeros(7, 1, dtype=ratio.dtype), torch.zeros_like(ratio))
+    loss, metrics = masked_ppo_loss(output, torch.zeros(7, dtype=torch.long), -ratio.log(), advantage,
+                                    torch.zeros_like(ratio), valid, config)
+    expected_loss = 0.8 + 0.9 - min(1.24, upper) - upper + 1.4 - 0.75
+    assert loss.item() == pytest.approx(expected_loss)
+    assert metrics[0].item() == pytest.approx(expected_loss)
+    assert metrics[4].item() / valid.sum() == pytest.approx(expected_clipped / 6)
+
+
+def test_dual_head_hl_gauss_routes_logits_losses_gradients_and_explained_variance(tmp_path):
+    from opensts.trainers.fast_ddp_trainer import _TrainingPolicy, _optimizer_for
+
+    torch.set_num_threads(1)
+    model_config = STS2ModelConfig(vocab_size=32, d_model=16, n_layers=1, n_heads=2, max_tokens=4,
+                                   max_actions=3, dual_value_heads=True, value_bins=51)
+    config = FastSTS2Config(str(tmp_path), model=model_config, minibatch=8, epochs=1, value_coef=1, entropy_coef=0)
+    model = _TrainingPolicy(model_config)
+    rows = rollout_arrays(model_config, 4)
+    rows["header"][:, 11] = rows["combat"][:] = [True, False, True, False]
+    rows["header"][:, 1] = [1, 2, 4, 5]
+    rows["cand_mask"][:] = True
+    rows["returns"][:] = [-40, -2, 1, 40]
+    heads = {}
+    combat_hook = model.value_mlp.register_forward_hook(lambda _, __, logits: heads.update(combat=logits))
+    macro_hook = model.value_mlp_macro.register_forward_hook(lambda _, __, logits: heads.update(macro=logits))
+    output = model(*(torch.from_numpy(rows[name]) for name in OBS_FIELDS))
+    combat_hook.remove()
+    macro_hook.remove()
+    combat = torch.from_numpy(rows["combat"])
+    assert output.value_logits.shape == (4, 51)
+    torch.testing.assert_close(output.value_logits[combat], heads["combat"][combat])
+    torch.testing.assert_close(output.value_logits[~combat], heads["macro"][~combat])
+    torch.testing.assert_close(output.value, (output.value_logits.softmax(-1) * model.value_centers).sum(-1))
+    torch.testing.assert_close(output.value_macro, (heads["macro"].softmax(-1) * model.value_centers).sum(-1))
+
+    returns = torch.from_numpy(rows["returns"])
+    targets = model.value_targets(returns)
+    assert targets.shape == (4, 51) and torch.all(targets >= 0) and torch.isfinite(targets).all()
+    torch.testing.assert_close(targets.sum(-1), torch.ones(4))
+    torch.testing.assert_close(targets, model.value_targets(returns.clamp(-5, 5)))
+    ce_combat = -(targets[combat] * heads["combat"][combat].log_softmax(-1)).sum()
+    ce_macro = -(targets[~combat] * heads["macro"][~combat].log_softmax(-1)).sum()
+    action = torch.zeros(4, dtype=torch.long)
+    logp = output.logits.log_softmax(-1)[:, 0].detach()
+    loss, sums = masked_ppo_loss(output, action, logp, torch.zeros(4), returns, torch.ones_like(combat), config,
+                                 targets, combat=combat)
+    torch.testing.assert_close(sums[[1, 5]], torch.stack((ce_combat, ce_macro)).detach())
+    torch.testing.assert_close(loss, ce_combat + ce_macro)
+    biases = (model.value_mlp[-1].bias, model.value_mlp_macro[-1].bias)
+    mixed = torch.autograd.grad(loss, biases, retain_graph=True)
+    for index, valid in enumerate((combat, ~combat)):
+        phase_loss, _ = masked_ppo_loss(output, action, logp, torch.zeros(4), returns, valid, config, targets,
+                                        combat=combat)
+        gradients = torch.autograd.grad(phase_loss, biases, retain_graph=True)
+        assert torch.count_nonzero(gradients[index]) > 0
+        assert torch.count_nonzero(gradients[1 - index]) == 0
+        torch.testing.assert_close(mixed[index], gradients[index])
+
+    values = torch.where(combat, output.value, output.value_macro).detach()
+    rows["value"][:] = values.numpy()
+    rows["logp"][:] = logp.numpy()
+    optimizer = _optimizer_for(model, config)
+    metrics, steps = ppo_update(model, model, optimizer, ExponentialMovingAverage(model), [rows], config,
+                                torch.device("cpu"), 1, False)
+    assert steps == 1
+    for stage, select, expected_ce in (("combat", combat, ce_combat), ("macro", ~combat, ce_macro)):
+        residual = returns[select] - values[select]
+        assert metrics[f"ev_{stage}"] == pytest.approx(float(1 - residual.var() / returns[select].var()), abs=2e-6)
+        assert metrics["loss_v" if stage == "combat" else "loss_v_macro"] == pytest.approx(float(expected_ce.detach()) / 2)
 
 
 def test_reproduction_ppo_fullgraph_with_padding_and_future_targets(tmp_path):

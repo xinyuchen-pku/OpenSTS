@@ -3,35 +3,39 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>RL 训练中台</title>
+  <title>OpenSTS Training Hub</title>
   <link rel="stylesheet" href="style.css">
   <script src="app.js" defer></script>
 </head>
 <body>
   <aside class="sidebar">
-    <a class="brand" href="#compare"><span class="brand-mark" aria-hidden="true"></span><span>RL 训练中台</span></a>
+    <a class="brand" href="#compare"><span class="brand-mark" aria-hidden="true"></span><span>OpenSTS Training Hub</span></a>
     <nav aria-label="训练记录">
-      <a data-tab="compare" href="#compare" aria-current="page">Compare <span>A/B 总览</span></a>
+      <a data-tab="compare" href="#compare" aria-current="page">Compare <span>Multi-Run Overview</span></a>
       <a data-tab="train" href="#train">Train <span>训练指标</span></a>
       <a data-tab="eval" href="#eval">Eval <span>独立评估</span></a>
       <a data-tab="systems" href="#systems">Systems <span>GPU 与流水线</span></a>
       <a data-tab="runs" href="#runs">Runs <span>配置、检查点与原始数据</span></a>
       <a data-tab="insights" href="#insights">Insights <span>抓牌、事件与关卡排行</span></a>
+      <a data-tab="provenance" href="#provenance">Provenance</a>
     </nav>
   </aside>
   <main>
     <header class="run-head">
-      <div><h1 id="title">RL 训练中台</h1><p id="run-profile" class="muted">正在连接训练记录</p></div>
-      <div class="run-status"><span id="state" class="status" role="status">正在连接</span><small id="connected"></small></div>
+      <div><h1 id="title">OpenSTS Training Hub</h1><p id="run-profile" class="muted">正在连接训练记录</p></div>
+      <div class="header-actions">
+        <a class="button primary-action" href="/provenance.html">Provenance &amp; Settings</a>
+        <div class="run-status"><span id="state" class="status" role="status">正在连接</span><small id="connected"></small></div>
+      </div>
     </header>
     <p id="connection" class="muted" role="status" hidden></p>
     <section id="overview" class="overview" aria-label="运行概要"></section>
     <section class="workspace" aria-labelledby="view-name">
       <div class="workspace-head">
-        <div class="view-heading"><h2 id="view-name">Compare</h2><p id="coverage" class="muted">A/B 总览</p></div>
+        <div class="view-heading"><h2 id="view-name">Compare</h2><p id="coverage" class="muted">Multi-Run Overview</p></div>
         <div id="arm-pills" class="arm-pills" role="group" aria-label="显示或隐藏运行"></div>
       </div>
-      <div class="controls workspace-controls">
+      <div id="dashboard-controls" class="controls workspace-controls">
         <div id="smoothing-control" class="smoothing-control">
           <div class="smoothing-caption"><label for="smoothing">平滑度</label><output id="smoothing-value" for="smoothing">0.60</output></div>
           <input id="smoothing" type="range" min="0" max="0.95" step="0.01" value="0.60">

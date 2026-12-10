@@ -64,6 +64,9 @@ button:hover, select:hover, .button:hover { background: var(--hover) }
 main { margin-left: var(--sidebar-width); padding: 27px clamp(16px, 2.45vw, 40px) 58px; max-width: 1760px }
 .run-head, .workspace-head, .dialog-head { display: flex; align-items: center; justify-content: space-between; gap: 14px }
 .run-head > div:first-child { min-width: 0 }
+.header-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px 14px; flex-wrap: wrap }
+.primary-action { background: var(--accent); border-color: var(--accent); color: var(--panel); font-weight: 650 }
+.primary-action:hover { background: #1D4ED8; border-color: #1D4ED8 }
 #run-profile { margin-top: 6px; overflow-wrap: anywhere; font-size: 12px }
 #connection { margin-top: 10px; color: var(--warning-ink) }
 .run-status { display: grid; gap: 5px; justify-items: end; white-space: nowrap }
@@ -120,7 +123,7 @@ main { margin-left: var(--sidebar-width); padding: 27px clamp(16px, 2.45vw, 40px
 .arm-pills button[aria-pressed="false"]::before, .legend button[aria-pressed="false"] .line-swatch { opacity: .35 }
 .tone-0 { --series-color: #2563EB } .tone-1 { --series-color: #059669 } .tone-2 { --series-color: #D97706 } .tone-3 { --series-color: #7C3AED }
 .tone-4 { --series-color: #E11D48 } .tone-5 { --series-color: #0891B2 } .tone-6 { --series-color: #0F766E } .tone-7 { --series-color: #4F46E5 }
-.arm-label { color: var(--series-color); white-space: nowrap }
+.arm-label { color: var(--series-color); min-width: 0; overflow-wrap: anywhere }
 .chart-group { margin: 0 0 16px }
 .chart-group > summary { list-style: none; display: flex; align-items: center; gap: 8px; padding: 4px 0; color: var(--fg); font-size: 13px; font-weight: 650; }
 .chart-group > summary::-webkit-details-marker { display: none }
@@ -143,6 +146,7 @@ main { margin-left: var(--sidebar-width); padding: 27px clamp(16px, 2.45vw, 40px
 .legend button { background: var(--panel-up) }
 .legend button[aria-disabled="true"] { cursor: default }
 .line-swatch { flex: 0 0 12px; width: 12px; height: 2px; border-radius: 2px; background: var(--series-color) }
+.line-swatch.dashed { background: repeating-linear-gradient(90deg, var(--series-color) 0 3px, transparent 3px 5px) }
 .legend-value { color: var(--muted); font: 10px/1.5 var(--mono) }
 .chart-frame { position: relative; min-width: 0; margin-top: auto }
 .chart canvas { display: block; width: 100%; height: 230px }
@@ -245,6 +249,27 @@ dialog.chart-inspector { width: min(1440px, 96vw) }
 #inspector-content > details { margin-top: 8px }
 pre { font: 11px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 400px; overflow: auto }
 .empty { padding: 12px 0; color: var(--muted); font-size: 12px }
+.archive-page { margin-inline: auto; max-width: 1280px; padding: clamp(16px, 4vw, 52px) }
+.archive-head { display: grid; justify-items: start; gap: 18px; margin-bottom: 22px }
+.archive .card { padding: clamp(12px, 2vw, 22px) }
+.archive .card h3 { margin-bottom: 8px; font-size: 16px }
+.archive h4 { margin: 0; font-size: 13px }
+.archive .table-wrap th, .archive .table-wrap td { min-width: 6rem; white-space: normal }
+.archive .table-wrap th { vertical-align: bottom }
+.archive .table-wrap td { vertical-align: top }
+.archive ul { padding-inline-start: 20px; margin: 4px 0 12px }
+.archive li { padding-block: 3px; overflow-wrap: anywhere }
+.archive li small { display: block }
+.diff-toggle { display: inline-flex; align-items: center; gap: 6px; margin-block: 2px 6px; cursor: pointer }
+.diff-toggle input { accent-color: var(--accent) }
+.commit, .copy-control, .command-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 9px }
+.commit { min-width: min(17rem, 48vw) }
+.commit code { font: 12px/1.5 var(--mono); overflow-wrap: anywhere }
+.copy-button { color: var(--accent); min-height: 26px; padding: 2px 8px; font-size: 12px }
+.copy-status { color: var(--healthy-ink); font-size: 11px }
+.command-block + .command-block { margin-top: 12px }
+.command-head { justify-content: space-between }
+.command-block pre { background: var(--bg); border: 1px solid var(--line); border-radius: 7px; margin-block: 5px; padding: 10px }
 @media (max-width: 1190px) {
   .overview { grid-template-columns: repeat(3, minmax(0, 1fr)) }
 }
@@ -264,6 +289,7 @@ pre { font: 11px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere
 }
 @media (max-width: 480px) {
   .run-head { align-items: flex-start; flex-wrap: wrap }
+  .header-actions { justify-content: flex-start }
   .run-status { justify-items: start }
   .overview { grid-template-columns: repeat(2, minmax(0, 1fr)) }
   .card { padding: 8px }

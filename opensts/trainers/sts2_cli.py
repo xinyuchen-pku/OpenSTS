@@ -16,6 +16,7 @@ from .sts2_rollout import status_of
 
 _RUNTIME_KEYS = ("runtime_manifest", "dotnet", "dll", "game_dir")
 _MODEL_DIMENSIONS = ("max_tokens", "max_actions")
+_VALUE_DISTRIBUTION = ("value_bins", "value_min", "value_max", "value_sigma")
 _MODEL_SWITCHES = ("dual_value_heads", "macro_attend", "future_head", "fh_detach", "future_content",
                    "obs_v16", "obs_v17", "obs_v18", "obs_v19")
 
@@ -47,6 +48,11 @@ def add_sts2_commands(commands):
         train.add_argument(f"--{name.replace('_', '-')}", type=float)
     train.add_argument("--max-tokens", type=int, help="maximum entity tokens per decision (default: 192)")
     train.add_argument("--max-actions", type=int, help="maximum candidate actions per decision (default: 48)")
+    train.add_argument("--value-bins", type=int, help="number of HL-Gauss value bins (0 keeps scalar values)")
+    train.add_argument("--value-min", type=float, help="lower edge of the HL-Gauss value range")
+    train.add_argument("--value-max", type=float, help="upper edge of the HL-Gauss value range")
+    train.add_argument("--value-sigma", type=float, help="standard deviation of the HL-Gauss value targets")
+    train.add_argument("--clip-high", type=float, help="upper PPO clipping margin (defaults to --clip-ratio)")
     train.add_argument("--compile-mode", choices=COMPILE_MODES)
     train.add_argument("--remote-inference", choices=REMOTE_INFERENCE_MODES,
                        help="where remote collectors run policy inference (default: auto)")
@@ -88,7 +94,7 @@ def _train_args(args):
         model_options = options.pop("model", {})
         if not isinstance(model_options, dict):
             raise ValueError("STS2 model configuration must be a JSON object")
-        model_options.update({key: getattr(args, key) for key in (*_MODEL_DIMENSIONS, *_MODEL_SWITCHES)
+        model_options.update({key: getattr(args, key) for key in (*_MODEL_DIMENSIONS, *_MODEL_SWITCHES, *_VALUE_DISTRIBUTION)
                               if getattr(args, key) is not None})
         if args.compact_obs is not None:
             binary = replace(binary, compact_observation=args.compact_obs)

@@ -136,6 +136,7 @@ class FastSTS2Config:
     mix_elite_share: float = 0.4
     boss_real_share: float = 0.75
     act_start_pool: int = 200
+    clip_high: float | None = None
 
     def __post_init__(self):
         if type(self.reproduction) is not bool:
@@ -185,6 +186,8 @@ class FastSTS2Config:
         if any(not isfinite(v) or v <= 0 for v in (self.clip_ratio, self.max_grad_norm, self.adam_lr,
                                                   self.muon_lr, self.worker_timeout)):
             raise ValueError("STS2 PPO parameters and worker timeout must be positive and finite")
+        if self.clip_high is not None and (type(self.clip_high) not in (int, float) or not 0 < self.clip_high < 10.0):
+            raise ValueError("STS2 clip_high must be finite and in (0, 10)")
         if type(self.eval_runs) is not int or self.eval_runs < 0 or type(self.remote_port) is not int or not 0 <= self.remote_port <= 65535:
             raise ValueError("Invalid STS2 evaluation count or remote port")
         if self.remote_port and self.remote_port + devices - 1 > 65535:
@@ -266,7 +269,9 @@ def masked_ppo_loss(output, actions, logp, advantage, returns, valid, config, va
     new_logp = distribution.gather(1, actions[:, None]).squeeze(1)
     log_ratio = new_logp - logp
     ratio = log_ratio.exp()
-    policy = -torch.minimum(ratio * advantage, ratio.clamp(1 - config.clip_ratio, 1 + config.clip_ratio) * advantage)
+    upper = config.clip_ratio if config.clip_high is None else config.clip_high
+    low, high = 1.0 - config.clip_ratio, 1.0 + upper
+    policy = -torch.minimum(ratio * advantage, ratio.clamp(low, high) * advantage)
     split_value = output.value_macro is not None and combat is not None
     split_entropy = config.ent_coef_macro is not None
     future = output.fh_pred is not None and config.fh_loss_coef > 0 and fh_valid is not None
@@ -276,7 +281,7 @@ def masked_ppo_loss(output, actions, logp, advantage, returns, valid, config, va
     else:
         value = -(value_targets * output.value_logits.log_softmax(-1)).sum(-1)
     entropy = -(distribution.exp() * distribution).sum(-1)
-    clip = ((ratio - 1).abs() > config.clip_ratio).float()
+    clip = ((ratio < low) | (ratio > high)).float()
     core = (policy, value, entropy, (ratio - 1) - log_ratio, clip)
     if combat is None or not (split_value or split_entropy or future):
         metrics = torch.stack(core).masked_fill(~valid, 0).sum(-1)
@@ -1175,7 +1180,8 @@ def evaluate(model, ema, runtime, config, device, bf16, version, steps):
     runs = len(episodes)
     acts = np.array([row["act"] for row in episodes])
     floors = np.array([row["floor"] for row in episodes])
-    act2, act3 = _act_reach_counts(acts, floors, zero_indexed=(acts == 0).any())
+    zero_indexed = bool(((acts == 0) | ((acts == 1) & (floors >= 18)) | ((acts == 2) & (floors >= 35))).any())
+    act2, act3 = _act_reach_counts(acts, floors, zero_indexed=zero_indexed)
     denom = max(runs, 1)
     return {"version": version, "total_steps": steps, "time": time(), "runs": runs,
             "win_rate": sum(row["win"] for row in episodes) / denom,
