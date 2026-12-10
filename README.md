@@ -6,7 +6,7 @@
 
 OpenSTS is an MIT-licensed platform for reinforcement learning, search, and reproducible evaluation in deckbuilding roguelikes. Train against a local headless Slay the Spire 2 host or profile the bundled CPU sandbox.
 
-**[Open the Live Public Cloudflare Monitor](https://rl.opensts-live.workers.dev)** · [Quickstart](#quickstart) · [Live A/B results](#live-ab-results) · [Architecture](#architecture)
+**[Open the OpenSTS Training Hub (Live Cloudflare Monitor)](https://rl.opensts-live.workers.dev)** · [Quickstart](#quickstart) · [500M-Step Results](#500m-step-ablation-results) · [Architecture](#architecture)
 
 ![Three-panel OpenSTS benchmark comparing engine simulation, GPU training, and kernel and memory efficiency](assets/speedup_benchmark.svg)
 
@@ -18,21 +18,22 @@ OpenSTS is an MIT-licensed platform for reinforcement learning, search, and repr
 
 The CPU sandbox figures come from Apple Silicon. See [performance profiling](docs/performance-profiling.md) for workload and timing definitions.
 
-## Live A/B Results
+## 500M-Step Ablation Results
 
-Each arm reached **~179M training steps over ~5 hours** on **4 GPUs**. Both arms use **48 fixed evaluation seeds** and select the highest-scoring legal action using exponentially averaged model weights (EMA).
+Every run trains for **500M steps** on **4 GPUs** (`13.1–13.9h`, identical `batch_steps=344,064`, `seed=42`) and is evaluated on the same **48 fixed seeds (`EVAL000`–`EVAL047`)** using greedy EMA weights.
 
-![Live 48-seed greedy EMA evaluation curves for the AlphaDefect baseline and Increment 1 Failure-Driven Restart](assets/live_ab_curves.svg)
+![500M-step 4-arm greedy EMA evaluation curves across Win Rate and Mean Floor](assets/live_ab_curves.svg)
 
-The chart plots 52 evaluations per arm, through the checkpoint at **176.5M training steps**.
+![500M-step final checkpoint comparison across AlphaDefect Baseline, Failure Replay, HL-Gauss Critic, and HL-Gauss + Clip-Higher](assets/final_ckpt_results.svg)
 
-| Evaluation metric | Arm A · Faithful AlphaDefect baseline | Arm B · Increment 1 + Failure-Restart |
-| --- | ---: | ---: |
-| Peak mean floor reached | 37.19 | **39.71** (+2.52 floors) |
-| Act 2 reach | 87.5% | **93.8%** |
-| Peak Act 3 reach | 50.0% | **60.4%** (+10.4 percentage points) |
+| Experiment | Final Ckpt (`v1454`, 500M) | Last-10 Mean | Peak Win Rate | 250M–500M AUC | Final Floor / Peak | Wall Time |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **AlphaDefect Baseline** | 16.7% (8/48) | 14.4% | 22.9% | 6.3% | 44.56 / 45.67 | 13.9h |
+| **+ Failure Replay** *(Inc 1)* | 25.0% (12/48) | 20.4% | 29.2% | 10.0% | 44.38 / 46.56 | 13.9h |
+| **+ HL-Gauss Critic** *(Inc 2)* | **33.3% (16/48)** *(2.0×)* | **22.1%** | **33.3%** | 13.0% | 45.33 / 46.50 | 13.1h |
+| **+ HL-Gauss + Clip-Higher** *(Inc 2+)* | 8.3% *(27 late KL spikes)* | 11.5% | **33.3%** | **15.3%** | **45.69 / 47.15** | 13.1h |
 
-**Arm A** uses the reference model, reward shaping, and a curriculum that mixes full runs with combat practice. **Arm B** keeps that setup and revisits fights the policy previously lost.
+Dual-Head **HL-Gauss (51 bins calibrated to `[-2.0, 8.5]`, `σ=0.155`)** doubles final 500M win rate over the faithful baseline (`16.7% → 33.3%`). Late-stage `KL > 0.06` spikes observed under constant LR directly motivate **Increment 3 (`KL-Stable` + `Adaptive Act-3 Curriculum`)**.
 
 ## Quickstart
 
@@ -63,65 +64,48 @@ opensts profile-sts2 --runtime-manifest runtime.json --steps 2000
 
 `profile-sts2` times stock and accelerated settings on matched scenario and action seeds and reports whether their decision traces agree.
 
-### Launch Arm A · Faithful AlphaDefect Baseline Reproduction
+### Launch AlphaDefect Baseline · Increment 1 / 2 / 3
 
-The following launch examples use one CUDA GPU (`--devices 0`). Put your local `catalog.json` in `catalog/`. In Linux containers, allocate enough `/dev/shm` for the rollout buffers.
-
-```sh
-opensts train-sts2 --runtime-manifest runtime.json --catalog-dir catalog/ \
-  --run-dir experiment/arm-a --devices 0 --compile --overlap-collect \
-  --reproduction
-```
-
-The preset uses separate value estimates for combat and run decisions. By default, evaluation uses seeds `EVAL000` through `EVAL047`.
-
-### Launch Arm B · Increment 1 (Failure-Driven Restart)
-
-Use a separate run directory and add **exactly three experiment flags** to Arm A:
+The examples below run on one CUDA GPU (`--devices 0`; pass `0,1,2,3` for 4-GPU DDP). Put your local `catalog.json` in `catalog/` and allocate enough `/dev/shm` in Linux containers.
 
 ```sh
+# Baseline · Faithful AlphaDefect Reproduction
 opensts train-sts2 --runtime-manifest runtime.json --catalog-dir catalog/ \
-  --run-dir experiment/arm-b --devices 0 --compile --overlap-collect \
-  --reproduction \
+  --run-dir experiment/baseline --devices 0 --compile --overlap-collect --reproduction
+
+# Increment 1 · + Failure Replay
+opensts train-sts2 --runtime-manifest runtime.json --catalog-dir catalog/ \
+  --run-dir experiment/failure-replay --devices 0 --compile --overlap-collect --reproduction \
   --failure-restart-frac 0.25 --boss-loss-power 1.5 --failure-pool-size 512
-```
 
-| Flag | Effect |
-| --- | --- |
-| `--failure-restart-frac 0.25` | Gives each combat practice start a 25% chance of revisiting a saved loss when the pool has entries. |
-| `--boss-loss-power 1.5` | Sets the sampling exponent to favor boss and elite losses. |
-| `--failure-pool-size 512` | Sets the failure snapshot pool budget to 512 entries. |
-
-### Resume after an interruption
-
-Repeat the original launch command with the same options and run directory, then add `--resume latest`. Here is Arm B:
-
-```sh
+# Increment 2 · + Dual-Head HL-Gauss Critic (51 bins, calibrated for gamma=1.0 shaped returns)
 opensts train-sts2 --runtime-manifest runtime.json --catalog-dir catalog/ \
-  --run-dir experiment/arm-b --devices 0 --compile --overlap-collect \
-  --reproduction \
+  --run-dir experiment/hl-gauss --devices 0 --compile --overlap-collect --reproduction \
   --failure-restart-frac 0.25 --boss-loss-power 1.5 --failure-pool-size 512 \
-  --resume latest
+  --value-bins 51 --value-min -2.0 --value-max 8.5 --value-sigma 0.155
+
+# Increment 3 · + KL-Stable (Cosine LR + Minibatch KL Guard) & Adaptive Act-3 Curriculum
+opensts train-sts2 --runtime-manifest runtime.json --catalog-dir catalog/ \
+  --run-dir experiment/inc3-act3 --devices 0 --compile --overlap-collect --reproduction \
+  --failure-restart-frac 0.25 --boss-loss-power 1.5 --failure-pool-size 512 \
+  --value-bins 51 --value-min -2.0 --value-max 8.5 --value-sigma 0.155 \
+  --lr-schedule cosine --lr-min-ratio 0.1 --minibatch-kl-guard --value-coef 0.25 \
+  --adaptive-curriculum --second-boss-share 0.35
 ```
 
-`latest.pt` points to the latest saved checkpoint. Resume restores model and EMA weights, optimizer state, training counters, and saved learner RNG state. Versioned checkpoints stay in `checkpoints/`.
+Add `--resume latest` to any command to resume cleanly from the latest immutable checkpoint (`checkpoints/`).
 
-Training picks up at the saved policy version and starts a fresh rollout.
-
-### Open the W&B-style local dashboard & Insights
+### Open the OpenSTS Training Hub (Local Dashboard & Provenance)
 
 ```sh
 python -m opensts.viz.web.server --experiment-dir experiment \
-  --arm 'Arm A=arm-a' --arm 'Arm B=arm-b'
+  --title "OpenSTS Training Hub" \
+  --arm 'AlphaDefect Baseline=baseline' \
+  --arm 'Failure Replay=failure-replay' \
+  --arm 'HL-Gauss Critic=hl-gauss'
 ```
 
-Open [localhost:8765](http://127.0.0.1:8765). Append `--catalog-media catalog/media.json` to the command if you have a local JSON media catalog for Insights.
-
-The dashboard reads each arm’s local `metrics.jsonl`, `eval.jsonl`, and `status.json`.
-
-| Smoothed training and evaluation curves | Curriculum telemetry | Insights |
-| --- | --- | --- |
-| Compare both arms across checkpoints. | Inspect practice starts and failure restarts. | Explore card and relic pick rates, event choices, and encounter and death leaderboards. |
+Open [localhost:8765](http://127.0.0.1:8765) (and `/provenance` for the reproducibility archive). Pass `--catalog-media catalog/media.json` for Insights artwork and `--provenance provenance.json` for full Git SHA, hyperparameter diff, and job ledger tracking.
 
 ## Architecture
 

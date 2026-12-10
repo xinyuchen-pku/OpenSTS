@@ -11,7 +11,8 @@ import numpy as np
 
 from ..env.backends.sts2_csharp import STS2BinaryConfig, STS2BinaryHost, STS2Runtime
 from ..models.sts2_entity_transformer import STS2ModelConfig
-from .fast_ddp_trainer import COMPILE_MODES, REMOTE_INFERENCE_MODES, FastSTS2Config, FastSTS2Trainer
+from .fast_ddp_trainer import COMPILE_MODES, LR_SCHEDULES, REMOTE_INFERENCE_MODES, FastSTS2Config, FastSTS2Trainer
+from .sts2_curriculum import validate_boss_act_probs
 from .sts2_rollout import status_of
 
 _RUNTIME_KEYS = ("runtime_manifest", "dotnet", "dll", "game_dir")
@@ -24,6 +25,14 @@ _MODEL_SWITCHES = ("dual_value_heads", "macro_attend", "future_head", "fh_detach
 def _runtime_options(parser):
     for option in _RUNTIME_KEYS:
         parser.add_argument(f"--{option.replace('_', '-')}")
+
+
+def _boss_act_probs(value):
+    try:
+        return validate_boss_act_probs(tuple(float(part) for part in value.split(",")))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            "expected three comma-separated, finite nonnegative weights with a positive sum") from exc
 
 
 def add_sts2_commands(commands):
@@ -44,8 +53,12 @@ def add_sts2_commands(commands):
                  "adam_lr", "muon_lr", "ema_decay", "eval_every_s", "failure_restart_frac", "boss_loss_power",
                  "worker_timeout", "coalesce_ms", "run_fraction", "ent_coef_macro", "muon_momentum", "fh_loss_coef",
                  "boss_fraction", "act1_fraction", "act2_fraction", "act3_fraction", "mix_fraction",
-                 "act1_elite_share", "act2_elite_share", "act3_elite_share", "mix_elite_share", "boss_real_share"):
+                 "act1_elite_share", "act2_elite_share", "act3_elite_share", "mix_elite_share", "boss_real_share",
+                 "lr_min_ratio", "second_boss_share"):
         train.add_argument(f"--{name.replace('_', '-')}", type=float)
+    train.add_argument("--lr-schedule", choices=LR_SCHEDULES)
+    train.add_argument("--boss-act-probs", type=_boss_act_probs, metavar="ACT1,ACT2,ACT3",
+                       help="relative boss sampling weights for the three acts")
     train.add_argument("--max-tokens", type=int, help="maximum entity tokens per decision (default: 192)")
     train.add_argument("--max-actions", type=int, help="maximum candidate actions per decision (default: 48)")
     train.add_argument("--value-bins", type=int, help="number of HL-Gauss value bins (0 keeps scalar values)")
@@ -57,7 +70,8 @@ def add_sts2_commands(commands):
     train.add_argument("--remote-inference", choices=REMOTE_INFERENCE_MODES,
                        help="where remote collectors run policy inference (default: auto)")
     for name in ("compile", "bf16", "compact_obs", "async_collect", "overlap_collect", "reproduction",
-                 "shaped_rewards", "muon_nesterov", "loop_cut", *_MODEL_SWITCHES):
+                 "shaped_rewards", "muon_nesterov", "loop_cut", "minibatch_kl_guard", "adaptive_curriculum",
+                 *_MODEL_SWITCHES):
         train.add_argument(f"--{name.replace('_', '-')}", action=argparse.BooleanOptionalAction, default=None)
     collect = commands.add_parser("collect-sts2", help="collect compact STS2 rollouts for a remote learner")
     _runtime_options(collect)

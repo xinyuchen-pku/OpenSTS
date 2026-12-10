@@ -23,6 +23,7 @@ from .sts2_rollout import ActorSettings, CPUInference, COLLECT, INFER, RolloutAc
 
 _MAGIC = b"OPENSTS-COLLECT-2\0"
 _LENGTH = Struct("<I")
+_PROGRESS = Struct("<d")
 _INFERENCE_OUTPUTS = ("value", "action", "logp")
 
 
@@ -147,10 +148,14 @@ class RemoteCollectorServer:
                 with self.lock:
                     seat = min(set(self.seat_range).difference(self.seats.values()))
                 settings = self.config.actor_settings(identity, pool_slot=seat)
+                actor_config = asdict(settings)
+                if not settings.adaptive_curriculum:
+                    # Keep the default handshake usable by existing collectors.
+                    del actor_config["adaptive_curriculum"]
                 capacity = self.config.batch_steps // self.world
                 connection.sendall(hmac.digest(self.token, b"learner:" + challenge, "sha256"))
                 _send_json(connection, {"model": asdict(self.config.model), "binary": asdict(self.config.actor_binary),
-                                        "actor": asdict(settings), "capacity": capacity,
+                                        "actor": actor_config, "capacity": capacity,
                                         "remote_inference": self.remote_inference, "gamma": self.config.gamma,
                                         "gae_lambda": self.config.gae_lambda})
                 connection.settimeout(self.config.worker_timeout)
@@ -186,6 +191,11 @@ class RemoteCollectorServer:
             rows = _arrays(self.config.model, count)
             for array in rows.values():
                 _read_into(connection, array)
+            if self.config.adaptive_curriculum:
+                progress, = _PROGRESS.unpack(_read(connection, _PROGRESS.size))
+                if not 0 <= progress <= 1:
+                    raise ValueError("Invalid remote STS2 curriculum progress")
+                rows["_curriculum_progress"] = progress
             _valid_rows(rows, self.config, version)
             if worker_slot is not None and not all(np.isfinite(rows[key]).all() for key in ("advantage", "returns")):
                 raise ValueError("Remote STS2 collector returned non-finite GAE")
@@ -325,6 +335,8 @@ def _collector_session(connection, token, runtime, lanes):
             connection.sendall(ROLLOUT_TOKEN.pack(COLLECT, count, (version << 32) | pool_size))
             for array in rows.values():
                 _send_array(connection, array[:count])
+            if settings.adaptive_curriculum:
+                connection.sendall(_PROGRESS.pack(actor.curriculum.progress))
 
 
 def run_collector(host, port, token_path, runtime, actors=1, lanes=None, connect_timeout=15.0, world_size=1):

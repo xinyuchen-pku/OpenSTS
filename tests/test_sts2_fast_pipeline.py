@@ -383,6 +383,38 @@ def test_remote_collects_flat_rows_and_training_uses_them(runtime, tmp_path):
     assert comparison["mcnemar_p_value"] == 1.0 and comparison["win_rate_ci_95"] == (0.0, 0.0)
 
 
+def test_remote_adaptive_actor_reports_progress(runtime, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from dataclasses import asdict
+    import hmac
+    import socket
+
+    from opensts.trainers.sts2_remote import _MAGIC, _collector_session, _read, _send_json, RemoteCollectorServer
+
+    options = STS2ModelConfig(d_model=16, n_layers=1, n_heads=2, max_tokens=8, max_actions=4)
+    config = FastSTS2Config(str(tmp_path), model=options, envs_per_actor=1, seed=0, adaptive_curriculum=True)
+    model = STS2EntityTransformer(options)
+    server = RemoteCollectorServer.__new__(RemoteCollectorServer)
+    server.config = config
+    weights = [value.detach().numpy() for value in model.state_dict().values()]
+    token = b"fixture-remote-token-32-bytes-long"
+    challenge = bytes(range(32))
+    left, right = socket.socketpair()
+    with ThreadPoolExecutor(max_workers=1) as threads, left, right:
+        left.settimeout(10)
+        actor = threads.submit(_collector_session, right, token, runtime[1], 1)
+        left.sendall(_MAGIC + challenge)
+        assert _read(left, 32) == hmac.digest(token, challenge, "sha256")
+        left.sendall(hmac.digest(token, b"learner:" + challenge, "sha256"))
+        _send_json(left, {"model": asdict(options), "binary": asdict(config.actor_binary),
+                          "actor": asdict(config.actor_settings(0)), "capacity": 8})
+        chunks = [server._request(0, left, weights, version, 8) for version in range(2)]
+        left.shutdown(socket.SHUT_RDWR)
+        actor.result(timeout=10)
+    assert [collect_statistics([chunk], torch.device("cpu"), 8, version)["progress"]
+            for version, chunk in enumerate(chunks)] == pytest.approx([0, .02])
+
+
 def test_remote_gpu_inference_over_socketpair(runtime, tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     import socket
@@ -1149,6 +1181,186 @@ def test_ppo_checks_kl_at_epoch_boundary_only(tmp_path, monkeypatch, target_kl, 
     assert losses["lr_now"] == cfg.adam_lr and losses["muon_lr"] == cfg.muon_lr
     assert losses["epochs"] == (1 if target_kl else 2)
     assert shapes == [(3,), *[()] * expected_kl_checks, (13,)]
+
+
+@pytest.mark.parametrize("minibatch_kls, target_kl, expected_steps", [
+    ((0.10, 0.26), 0.2, 2),  # Both minibatches stay below their respective limits.
+    ((0.15, 0.27), 0.2, 1),  # Cumulative KL exceeds the target.
+    ((0.00, 0.35), 0.2, 1),  # The minibatch alone exceeds 1.5 times the target.
+    ((0.35, 0.35), 0.2, 1),  # A stale first minibatch still gets one update.
+    ((0.35, 0.35), 0.0, 2),  # A zero target disables the guard.
+])
+def test_minibatch_kl_guard_thresholds(tmp_path, monkeypatch, minibatch_kls, target_kl, expected_steps):
+    from opensts.trainers import fast_ddp_trainer as trainer
+
+    options = STS2ModelConfig(d_model=8, n_layers=1, n_heads=1, max_tokens=3, max_actions=3)
+    model = STS2EntityTransformer(options)
+    rows = rollout_arrays(options, 4)
+    cfg = FastSTS2Config(str(tmp_path), model=options, batch_steps=4, minibatch=2, epochs=1,
+                         minibatch_kl_guard=True, target_kl=target_kl)
+    kls = iter(minibatch_kls)
+    loss = trainer.masked_ppo_loss
+
+    def with_known_kl(*args, **kwargs):
+        objective, metrics = loss(*args, **kwargs)
+        metrics[3] = next(kls) * 2
+        return objective, metrics
+
+    monkeypatch.setattr(trainer, "masked_ppo_loss", with_known_kl)
+    opt = trainer._optimizer_for(model, cfg)
+    ema = ExponentialMovingAverage(model)
+    metrics, steps = ppo_update(model, model, opt, ema, [rows], cfg, torch.device("cpu"), 1, False)
+    assert steps == ema.state_dict()["updates"] == expected_steps
+    assert metrics["approx_kl"] == pytest.approx(sum(minibatch_kls) / 2)
+    assert all(np.isfinite(value) for value in metrics.values())
+    if steps == 1:
+        assert all(p.grad is None for p in model.parameters())
+
+
+def _minibatch_kl_guard_ddp_rank(rank, directory, rendezvous):
+    from datetime import timedelta
+    from unittest.mock import patch
+
+    from opensts.trainers import fast_ddp_trainer as trainer
+
+    torch.set_num_threads(1)
+    torch.distributed.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2,
+                                         timeout=timedelta(seconds=15))
+    try:
+        options = STS2ModelConfig(d_model=8, n_layers=1, n_heads=1, max_tokens=3, max_actions=3)
+        model = STS2EntityTransformer(options)
+        learner = torch.nn.parallel.DistributedDataParallel(model)
+        # Only rank zero has a valid row in the final global minibatch.
+        rows = rollout_arrays(options, 5 - rank)
+        cfg = FastSTS2Config(directory, model=options, batch_steps=12, minibatch=4, grad_accum=2,
+                             epochs=3, minibatch_kl_guard=True, target_kl=0.1)
+        opt = trainer._optimizer_for(model, cfg)
+        ema = ExponentialMovingAverage(model)
+        loss = trainer.masked_ppo_loss
+        calls = 0
+
+        def with_rank_local_kl(*args, **kwargs):
+            nonlocal calls
+            objective, metrics = loss(*args, **kwargs)
+            calls += 1
+            metrics[3] = 0.20 if rank == 0 and calls == 5 else 0.0
+            return objective, metrics
+
+        with patch.object(trainer, "masked_ppo_loss", with_rank_local_kl):
+            metrics, steps = ppo_update(model, learner, opt, ema, [rows], cfg, torch.device("cpu"), 2, False)
+        assert calls == 6 and steps == ema.state_dict()["updates"] == 2
+        assert metrics["epochs"] == 1 and metrics["approx_kl"] == pytest.approx(0.20 / 9)
+        assert all(p.grad is None for p in model.parameters())
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="PyTorch Gloo is unavailable")
+def test_minibatch_kl_guard_agrees_across_ddp_ranks_with_padding(tmp_path):
+    import socket
+
+    with socket.socket() as listener:
+        try:
+            listener.bind(("127.0.0.1", 0))
+        except PermissionError:
+            pytest.skip("Loopback sockets are disabled by the test sandbox")
+    torch.multiprocessing.spawn(_minibatch_kl_guard_ddp_rank,
+                                args=(str(tmp_path), (tmp_path / "rendezvous").as_uri()), nprocs=2)
+
+
+def test_increment_3_cli_options_and_overrides(runtime, tmp_path, monkeypatch):
+    from opensts.cli import main
+    from opensts.trainers import sts2_cli
+
+    trainer = Mock()
+    monkeypatch.setattr(sts2_cli, "FastSTS2Trainer", trainer)
+    command = ["train-sts2", "--runtime-manifest", str(runtime[0]), "--run-dir", str(tmp_path)]
+    assert main(command) == 0
+    defaults = trainer.call_args.args[0]
+    assert (defaults.lr_schedule, defaults.lr_min_ratio, defaults.minibatch_kl_guard) == ("constant", 0.1, False)
+    assert (defaults.second_boss_share, defaults.boss_act_probs, defaults.adaptive_curriculum) == (
+        0.0, (0.3, 0.45, 0.25), False)
+    options = tmp_path / "options.json"
+    options.write_text(json.dumps({"minibatch_kl_guard": True, "adaptive_curriculum": True, "boss_act_probs": [1, 2, 3]}))
+    assert main(command + ["--config", str(options), "--lr-schedule", "cosine", "--lr-min-ratio", "0.25",
+                           "--second-boss-share", "0.6", "--boss-act-probs", "0, 2, 1",
+                           "--no-minibatch-kl-guard", "--no-adaptive-curriculum"]) == 0
+    cfg = trainer.call_args.args[0]
+    settings = cfg.actor_settings(0)
+    assert (cfg.lr_schedule, cfg.lr_min_ratio, cfg.minibatch_kl_guard) == ("cosine", 0.25, False)
+    assert (settings.second_boss_share, settings.boss_act_probs, settings.adaptive_curriculum) == (
+        0.6, (0.0, 2.0, 1.0), False)
+    assert main(command + ["--minibatch-kl-guard", "--adaptive-curriculum"]) == 0
+    cfg = trainer.call_args.args[0]
+    assert cfg.minibatch_kl_guard and cfg.actor_settings(0).adaptive_curriculum and cfg.actor_reports
+    assert cfg.actor_binary.snapshots
+    with pytest.raises(SystemExit, match="2"):
+        main(command + ["--boss-act-probs", "0,0,0"])
+
+
+@pytest.mark.parametrize("name, value", [
+    ("lr_schedule", "linear"), ("lr_min_ratio", 0), ("lr_min_ratio", 1.01),
+    ("lr_min_ratio", float("nan")), ("lr_min_ratio", float("inf")),
+    ("second_boss_share", -0.1), ("second_boss_share", 1.01), ("second_boss_share", float("nan")),
+    ("boss_act_probs", (1, 2)), ("boss_act_probs", (0, 0, 0)), ("boss_act_probs", (0.5, -0.1, 0.6)),
+    ("boss_act_probs", (0.5, float("inf"), 0.5)),
+])
+def test_increment_3_rejects_invalid_config(tmp_path, name, value):
+    with pytest.raises(ValueError, match=name):
+        FastSTS2Config(str(tmp_path), **{name: value})
+
+
+def test_increment_3_cosine_metrics_resume_and_adaptive_progress(runtime, tmp_path):
+    from opensts.trainers.fast_ddp_trainer import _cosine_lr_scale
+
+    try:
+        probe = shared_memory.SharedMemory(create=True, size=1)
+    except PermissionError:
+        pytest.skip("POSIX shared memory is disabled by the test sandbox")
+    else:
+        probe.close()
+        probe.unlink()
+    run, resumed = tmp_path / "cosine", tmp_path / "resumed"
+    options = tmp_path / "train.json"
+    options.write_text(json.dumps({
+        "runtime_manifest": runtime[0].name, "run_dir": str(run), "actors": 1, "envs_per_actor": 1,
+        "seed": 0, "batch_steps": 8, "minibatch": 4, "epochs": 1, "total_steps": 35, "opt_warmup": 2,
+        "adam_lr": 0.001, "muon_lr": 0.002, "eval_runs": 0,
+        "model": {"d_model": 16, "n_layers": 1, "n_heads": 2, "max_tokens": 8, "max_actions": 4},
+    }))
+    cmd = [sys.executable, "-m", "opensts.cli", "train-sts2", "--config", str(options),
+           "--lr-schedule", "cosine", "--lr-min-ratio", "0.2", "--minibatch-kl-guard", "--adaptive-curriculum"]
+
+    def run_cli(args):
+        result = subprocess.run(cmd + args, capture_output=True, text=True, timeout=45)
+        assert result.returncode == 0, result.stdout + result.stderr
+
+    def read_metrics(directory):
+        return [json.loads(line) for line in (directory / "metrics.jsonl").read_text().splitlines()]
+
+    run_cli([])
+    rows = read_metrics(run)
+    assert [row["version"] for row in rows] == [1, 2, 3, 4, 5]
+    assert [row["total_steps"] for row in rows] == [8, 16, 24, 32, 35]
+    scales = [.55, 1, .8, .4, .2]
+    for row, scale in zip(rows, scales, strict=True):
+        checkpoint = run / "checkpoints" / f"ckpt-v{row['version']:06d}.pt"
+        parts = torch.load(checkpoint, weights_only=True)["optimizer"]
+        assert row["lr_now"] == pytest.approx(.001 * scale)
+        assert row["muon_lr"] == pytest.approx(.002 * scale)
+        assert all(group["lr"] == row["lr_now"] for group in parts["adamw"]["param_groups"])
+        assert all(group["lr"] == row["muon_lr"] for group in parts["muon"]["param_groups"])
+    assert rows[0]["progress"] == 0 and rows[1]["progress"] > 0
+    cfg = json.loads((run / "config.json").read_text())
+    assert (cfg["lr_schedule"], cfg["lr_min_ratio"], cfg["minibatch_kl_guard"], cfg["adaptive_curriculum"]) == (
+        "cosine", .2, True, True)
+    prefix = run / "checkpoints" / "ckpt-v000003.pt"
+    run_cli(["--run-dir", str(resumed), "--resume", str(prefix)])
+    for actual, expected in zip(read_metrics(resumed), rows[3:], strict=True):
+        for field in ("version", "total_steps", "lr_now", "muon_lr"):
+            assert actual[field] == expected[field]
+    cfg = FastSTS2Config(str(tmp_path), total_steps=35, batch_steps=8, lr_schedule="cosine", lr_min_ratio=.2)
+    assert _cosine_lr_scale(cfg, 0) == 1 and _cosine_lr_scale(cfg, 8) == .2
 
 
 def test_train_cli_speed_options(runtime, tmp_path, monkeypatch):

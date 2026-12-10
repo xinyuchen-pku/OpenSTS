@@ -127,6 +127,39 @@ def test_progress_and_snapshot_only_fallback(catalog):
     assert cur.sample(pools=SnapshotPools())['slot'] == 'mix'
 
 
+@pytest.mark.parametrize('progress', [0, .5, 1])
+def test_adaptive_sampling_interpolates_acts_and_second_boss(catalog, progress):
+    pools = populated_pools()
+    pools.add(dict(act=2, room='Boss', encounter='second'), 'second-snapshot', second=True)
+    cur = CombatCurriculum(catalog, CurriculumConfig(adaptive_curriculum=True), seed=14)
+    counts = Counter()
+    for _ in range(8000):
+        sample = cur.sample(progress=progress, pools=pools)
+        counts[sample['slot'], sample['act']] += 1
+        if sample.get('second'):
+            counts['second'] += 1
+    bosses = [counts['boss', act] for act in range(3)]
+    expected_boss = (1 - progress) * np.array([.30, .45, .25]) + progress * np.array([.05, .20, .75])
+    np.testing.assert_allclose(np.array(bosses) / sum(bosses), expected_boss, atol=.035)
+    assert counts['second'] / bosses[2] == pytest.approx(.35 * progress, abs=.045)
+    expected_fights = (1 - progress) * np.array([.08, .47, .10]) + progress * np.array([.04, .21, .40])
+    actual_fights = np.array([counts[f'act{act + 1}', act] for act in range(3)]) / 8000
+    np.testing.assert_allclose(actual_fights, expected_fights, atol=.02)
+    assert actual_fights.sum() == pytest.approx(.65, abs=.025)
+
+
+@pytest.mark.parametrize('adaptive, progress, expected', [(False, 0, .6), (True, .5, .3), (True, 1, .6)])
+def test_second_boss_share_uses_explicit_target(catalog, adaptive, progress, expected):
+    pools = populated_pools()
+    pools.add(dict(act=2, room='Boss', encounter='second'), 'second-snapshot', second=True)
+    cfg = CurriculumConfig(boss_fraction=1, boss_act_probs=(0, 0, 2), second_boss_share=.6,
+                           adaptive_curriculum=adaptive)
+    cur = CombatCurriculum(catalog, cfg, seed=3)
+    samples = [cur.sample(progress=progress, pools=pools) for _ in range(3000)]
+    act3 = [spec for spec in samples if spec['act'] == 2]
+    assert sum(bool(spec.get('second')) for spec in act3) / len(act3) == pytest.approx(expected, abs=.035)
+
+
 def observation(*, act=0, floor=1, hp=80, maximum=100, in_combat=True, enemy=100,
                 done=False, victory=False, won=0, stuck=False, room='Monster', action=1,
                 pots=0, stage=0, extra=None):
@@ -161,6 +194,28 @@ def actor_with(cfg, first, spec=None, capacity=20):
     actor._send_reset(0, {'mode': 'combat' if spec else 'run'}, spec)
     actor._receive_reset(0, first)
     return actor, rows
+
+
+def test_adaptive_progress_uses_resolved_early_act_combat_results():
+    actor, _ = actor_with(settings(adaptive_curriculum=True), observation(act=0))
+    for row, (act, room, won, stuck) in enumerate([
+        (0, 'Monster', True, False), (1, 'Elite', True, False), (1, 'Boss', False, False),
+        (2, 'Boss', True, False), (1, 'Boss', False, True),
+    ]):
+        spec = {'act': act, 'room': room, 'encounter': 'fixture', 'slot': f'act{act + 1}'}
+        actor._send_reset(0, {'mode': 'combat', 'spec': spec}, spec)
+        actor._receive_reset(0, observation(act=act, room=room))
+        actor._record_transition(0, row, observation(act=act, in_combat=False, done=True, victory=won,
+                                                     won=int(won), stuck=stuck), 0)
+    assert actor.progress_wins == [True, True, False]
+    assert actor.curriculum.update_progress(actor.progress_wins) == 0
+    for _ in range(60):
+        actor.curriculum.update_progress([True] * 4)
+    assert actor.curriculum.progress == 1
+    assert actor.curriculum.update_progress([False] * 4) == pytest.approx(.98)
+    for _ in range(60):
+        actor.curriculum.update_progress([False] * 4)
+    assert actor.curriculum.progress == 0
 
 
 def test_full_run_reward_milestones_and_telemetry():

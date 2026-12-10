@@ -85,6 +85,7 @@ class ActorSettings:
     future_horizon: int = 8
     run_hp_shaping: float = 0.0
     potion_free: tuple[str, ...] = ("POTION_SHAPED_ROCK",)
+    adaptive_curriculum: bool = False
 
 
 def _room(spec):
@@ -306,7 +307,8 @@ class RolloutActor:
         self.restarted = [False] * settings.envs
         self.tail = len(rows["action"]) - settings.envs
         self.repro = (settings.shaped_rewards or settings.run_fraction != 1.0
-                      or settings.failure_restart_frac > 0 or settings.catalog_path is not None)
+                      or settings.failure_restart_frac > 0 or settings.catalog_path is not None
+                      or settings.adaptive_curriculum)
         self.episodes = [EpisodeState() for _ in range(settings.envs)]
         self.collection = 0
         self.progress_wins = []
@@ -585,9 +587,12 @@ class RolloutActor:
             if state.room == 3 and combat_win:
                 encounter = state.encounter or self.catalog.encounter_name(before.header[16])
                 state.bosses.append((state.combat_act, encounter))
+        resolved_combat = combat_end and not stuck and (terminal or not end or combat_win)
+        if settings.adaptive_curriculum and resolved_combat and state.combat_act in (0, 1) and state.room in (1, 2, 3):
+            self.progress_wins.append(combat_win)
         if self.repro and practice_end:
             spec = state.spec
-            if spec.get("slot") is None:
+            if not settings.adaptive_curriculum and spec.get("slot") is None:
                 self.progress_wins.append(win)
             if not stuck and chain:
                 self.curriculum.record(("chain", spec["encounter"], spec["next_encounter"]), win)
@@ -611,7 +616,7 @@ class RolloutActor:
         rows["stuck"][row] = stuck
         rows["run_return"][row] = state.total_reward if end else 0.0
         rows["hp_delta"][row] = (after.hp - state.hp_start) / state.max_hp if end else 0.0
-        rows["combat_end"][row] = combat_end and not stuck and (terminal or not end or combat_win)
+        rows["combat_end"][row] = resolved_combat
         rows["combat_win"][row] = combat_end and combat_win
         rows["combat_room"][row] = state.room if before.in_combat or instantaneous else 0
         rows["combat_act"][row] = state.combat_act if before.in_combat or instantaneous else before.act

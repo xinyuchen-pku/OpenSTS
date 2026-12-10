@@ -7,7 +7,7 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from hashlib import file_digest
 import json
-from math import ceil, isfinite
+from math import ceil, cos, isfinite, pi
 import multiprocessing as mp
 import os
 import selectors
@@ -29,12 +29,13 @@ from ..env.shm_ring import OBS_FIELDS, ROLLOUT_TOKEN, RolloutShmRing, observatio
 from ..models.ema import ExponentialMovingAverage
 from ..models.sts2_entity_transformer import STS2EntityTransformer, STS2ModelConfig
 from .gpu_policy_server import GPUInferenceServer
-from .sts2_curriculum import GameCatalog
+from .sts2_curriculum import GameCatalog, validate_boss_act_probs
 from .sts2_rollout import (ActorSettings, COLLECT, CPUInference, INFER, MODE_RUN, RECOVER, ROOM_IDS,
                            STOP, RolloutActor, gaussian_advantage, local_worker, reset_request, status_of)
 
 COMPILE_MODES = ("default", "reduce-overhead", "max-autotune-no-cudagraphs")
 REMOTE_INFERENCE_MODES = ("auto", "cpu", "gpu")
+LR_SCHEDULES = ("constant", "cosine")
 _STANDARD_MAX_FLOOR = 51
 _UNSET = object()
 _PRESET = {
@@ -137,6 +138,12 @@ class FastSTS2Config:
     boss_real_share: float = 0.75
     act_start_pool: int = 200
     clip_high: float | None = None
+    lr_schedule: str = "constant"
+    lr_min_ratio: float = 0.1
+    minibatch_kl_guard: bool = False
+    second_boss_share: float = 0.0
+    boss_act_probs: tuple[float, float, float] = (0.3, 0.45, 0.25)
+    adaptive_curriculum: bool = False
 
     def __post_init__(self):
         if type(self.reproduction) is not bool:
@@ -166,6 +173,13 @@ class FastSTS2Config:
             raise ValueError(f"Invalid STS2 compile mode: {self.compile_mode}")
         if self.remote_inference not in REMOTE_INFERENCE_MODES:
             raise ValueError(f"Invalid STS2 remote inference mode: {self.remote_inference}")
+        if self.lr_schedule not in LR_SCHEDULES:
+            raise ValueError("lr_schedule must be constant or cosine")
+        if not isfinite(self.lr_min_ratio) or not 0 < self.lr_min_ratio <= 1:
+            raise ValueError("lr_min_ratio must be finite and in (0, 1]")
+        if not 0 <= self.second_boss_share <= 1:
+            raise ValueError("second_boss_share must be in [0, 1]")
+        object.__setattr__(self, "boss_act_probs", validate_boss_act_probs(self.boss_act_probs))
         fractions = (self.failure_restart_frac, self.gamma, self.gae_lambda, self.run_fraction, self.boss_fraction,
                      self.act1_fraction, self.act2_fraction, self.act3_fraction, self.mix_fraction,
                      self.act1_elite_share, self.act2_elite_share, self.act3_elite_share, self.mix_elite_share,
@@ -200,7 +214,8 @@ class FastSTS2Config:
                (self.seed, self.action_seed if self.action_seed is not None else self.seed)):
             raise ValueError("STS2 scenario and action seeds must be nonnegative 63-bit integers")
         if any(type(getattr(self, key)) is not bool for key in
-               ("compile", "bf16", "async_collect", "overlap_collect", "shaped_rewards", "muon_nesterov", "loop_cut")):
+               ("compile", "bf16", "async_collect", "overlap_collect", "shaped_rewards", "muon_nesterov", "loop_cut",
+                "minibatch_kl_guard", "adaptive_curriculum")):
             raise ValueError("STS2 on/off settings must be boolean")
 
     @property
@@ -220,13 +235,13 @@ class FastSTS2Config:
 
     @property
     def actor_binary(self):
-        if self.run_fraction < 1.0 or self.failure_restart_frac > 0:
+        if self.run_fraction < 1.0 or self.failure_restart_frac > 0 or self.adaptive_curriculum:
             return replace(self.binary, snapshots=True, allow_checkpoints=True)
         return self.binary
 
     @property
     def curriculum_enabled(self):
-        return self.run_fraction < 1.0 or self.shaped_rewards or self.catalog_path is not None
+        return self.run_fraction < 1.0 or self.shaped_rewards or self.catalog_path is not None or self.adaptive_curriculum
 
     @property
     def actor_reports(self):
@@ -250,7 +265,7 @@ class FastSTS2Config:
             "shaped_rewards", "catalog_path", "run_fraction", "boss_fraction", "boss_real_share",
             "act1_fraction", "act2_fraction", "act3_fraction", "mix_fraction", "act1_elite_share",
             "act2_elite_share", "act3_elite_share", "mix_elite_share", "act_start_pool", "loop_cut",
-            "stall_turns", "max_steps_combat")}
+            "stall_turns", "max_steps_combat", "second_boss_share", "boss_act_probs", "adaptive_curriculum")}
         # Without practice lanes, keep the compact path's failure-retry lanes available.
         return ActorSettings(
             self.envs_per_actor, self.seed + 1009 * identity, (base_action + identity) % 2**63,
@@ -436,7 +451,23 @@ def _minibatch_counts(total, width, world):
             for start in range(0, base + bool(extra), width)]
 
 
-def ppo_update(model, learner, optimizer, ema, rollouts, config, device, world, bf16, *, staging=None, total=None):
+def _cosine_lr_scale(config, version):
+    if config.opt_warmup and version <= config.opt_warmup:
+        return 0.1 + 0.9 * version / config.opt_warmup
+    total_updates = max(1, ceil(config.total_steps / config.batch_steps))
+    if version >= total_updates:
+        return config.lr_min_ratio
+    progress = (version - config.opt_warmup) / (total_updates - config.opt_warmup)
+    return config.lr_min_ratio + (1 - config.lr_min_ratio) * (1 + cos(pi * progress)) / 2
+
+
+def ppo_update(model, learner, optimizer, ema, rollouts, config, device, world, bf16, *, staging=None, total=None,
+               version=1):
+    lr_scale = 1
+    if config.lr_schedule == "cosine":
+        lr_scale = _cosine_lr_scale(config, version)
+        optimizer.set_lr_scale(lr_scale)
+    guard = config.minibatch_kl_guard and config.target_kl > 0
     fields = (*OBS_FIELDS, "action", "logp", "advantage", "returns", "value", "combat")
     future = model.config.future_head and config.fh_loss_coef > 0
     rich = model.config.dual_value_heads or config.ent_coef_macro is not None or future
@@ -463,6 +494,9 @@ def ppo_update(model, learner, optimizer, ema, rollouts, config, device, world, 
     grad_norms = []
     for epochs in range(1, config.epochs + 1):
         epoch_metrics = torch.zeros_like(summary)
+        epoch_kl = 0.0
+        epoch_samples = 0
+        stop = False
         indices = torch.randperm(count, device=device)
         indices = torch.cat((indices, torch.full((rounds * width - count,), count, device=device, dtype=torch.long)))
         if future:
@@ -473,6 +507,7 @@ def ppo_update(model, learner, optimizer, ema, rollouts, config, device, world, 
             fh_denominators = (None,) * rounds
         for batch, global_count, fh_denominator in zip(indices.split(width), batch_counts, fh_denominators, strict=True):
             optimizer.zero_grad()
+            mb_metrics = torch.zeros_like(summary) if guard else epoch_metrics
             for index, rows in enumerate(batch.split(micro), 1):
                 sync = learner.no_sync() if distributed and index < config.grad_accum else nullcontext()
                 autocast = torch.autocast("cuda", dtype=torch.bfloat16) if bf16 else nullcontext()
@@ -487,7 +522,23 @@ def ppo_update(model, learner, optimizer, ema, rollouts, config, device, world, 
                                                     data["advantage"][rows], returns, rows != count, config, targets,
                                                     combat=data["combat"][rows] if rich else None, **auxiliary)
                     (loss * world / global_count).backward()
-                epoch_metrics += metrics
+                mb_metrics += metrics
+            if guard:
+                # Backward has finished on every rank. The forward KL measures
+                # the current policy drift, before this minibatch can change it.
+                mb_kl = _global_sum(mb_metrics[3].clone()).item()
+                epoch_kl += mb_kl
+                epoch_samples += global_count
+                epoch_metrics += mb_metrics
+                if not isfinite(mb_kl):
+                    optimizer.zero_grad()
+                    raise RuntimeError("Non-finite STS2 minibatch KL during PPO update")
+                # Allow the first step even if its rollout came from a stale policy.
+                if steps and (mb_kl / global_count > 1.5 * config.target_kl
+                              or epoch_kl / epoch_samples > config.target_kl):
+                    optimizer.zero_grad()
+                    stop = True
+                    break
             norm = torch.nn.utils.clip_grad_norm_(model.parameters(), config.max_grad_norm,
                                                   error_if_nonfinite=device.type != "cuda")
             grad_norms.append(norm)
@@ -497,13 +548,16 @@ def ppo_update(model, learner, optimizer, ema, rollouts, config, device, world, 
             ema.update(model)
             steps += 1
         summary += epoch_metrics
-        samples += total
-        if config.target_kl and _global_sum(epoch_metrics[3].clone()).item() / total > config.target_kl:
+        samples += epoch_samples if guard else total
+        if guard:
+            if stop or epoch_kl / epoch_samples > config.target_kl:
+                break
+        elif config.target_kl and _global_sum(epoch_metrics[3].clone()).item() / total > config.target_kl:
             break
     combat, returns = data["combat"], data["returns"]
     residual = returns - data["value"]
     # Reuse the pre-clip norms in the existing summary reduction.
-    norms = torch.stack(grad_norms)
+    norms = torch.stack(grad_norms) if grad_norms else summary.new_empty(0)
     def variance_inputs(mask):
         return (mask.sum(), (returns * mask).sum(), (returns.square() * mask).sum(),
                 (residual * mask).sum(), (residual.square() * mask).sum())
@@ -528,8 +582,9 @@ def ppo_update(model, learner, optimizer, ema, rollouts, config, device, world, 
 
     def current_lr(name, default):
         part = optimizer.optimizers.get(name)
-        return part.param_groups[0]["lr"] if part is not None else default
+        return part.param_groups[0]["lr"] if part is not None else default * lr_scale
 
+    grad_samples = max(1, world * steps)
     return {
         "loss_pi": pi / samples,
         "loss_v": v / max(1, samples - macro_n) if model.config.dual_value_heads else v / samples,
@@ -538,8 +593,8 @@ def ppo_update(model, learner, optimizer, ema, rollouts, config, device, world, 
         "entropy_macro": entropy_macro / max(1, macro_n),
         "approx_kl": kl / samples, "clip_frac": clip / samples,
         "ev_combat": explained(*report[:5]), "ev_macro": explained(*report[5:10]) if rich else 0.0,
-        "fh_loss": fh / max(1, fh_n), "grad_norm": norm_sum / (world * steps),
-        "grad_clip": clipped / (world * steps), "lr_now": current_lr("adamw", config.adam_lr),
+        "fh_loss": fh / max(1, fh_n), "grad_norm": norm_sum / grad_samples,
+        "grad_clip": clipped / grad_samples, "lr_now": current_lr("adamw", config.adam_lr),
         "muon_lr": current_lr("muon", config.muon_lr), "epochs": epochs,
     } | ({"macro_frac": macro_n / samples} if rich else {}), steps
 
@@ -1212,8 +1267,8 @@ def collect_statistics(rollouts, device, remote_count, version=0):
         practice = rows["practice_end"]
         practice_win = rows["practice_win"]
         report = rows.get("_actor_report")
-        progress = report.get("progress") if report is not None else None
-        # Remote rollouts have transition flags but no actor report. A restart
+        progress = report.get("progress") if report is not None else rows.get("_curriculum_progress")
+        # Remote rollouts have transition flags but no local actor counts. A restart
         # can be matched to its finish only if both are in the received chunk.
         if report is None:
             restart = rows["restart"]
@@ -1436,7 +1491,7 @@ def _warmup_compiled_learner(learner, optimizer, config, device, world, bf16):
 def _optimizer_for(model, config):
     return PartitionedOptimizer(model, adam_lr=config.adam_lr, muon_lr=config.muon_lr,
                                 momentum=config.muon_momentum, nesterov=config.muon_nesterov,
-                                opt_warmup=config.opt_warmup, rms=0.2)
+                                opt_warmup=config.opt_warmup if config.lr_schedule == "constant" else 0, rms=0.2)
 
 
 def _train_rank(rank, world, config, runtime, device, bf16):
@@ -1549,7 +1604,8 @@ def _train_rank(rank, world, config, runtime, device, bf16):
                 statistics = collect_statistics(rollouts, device, remote_size, version)
                 prepared = monotonic()
                 losses, updates = ppo_update(raw, learner, optimizer, ema, [rows for rows, *_ in rollouts],
-                                             config, device, world, bf16, staging=staging, total=amount)
+                                             config, device, world, bf16, staging=staging, total=amount,
+                                             version=version + 1)
                 finished = monotonic()
                 total += amount
                 version += 1

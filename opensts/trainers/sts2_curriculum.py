@@ -8,9 +8,22 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass
 import json
+from math import isfinite
 from pathlib import Path
 
 import numpy as np
+
+
+def validate_boss_act_probs(values):
+    message = 'boss_act_probs must contain three finite, nonnegative weights with a positive sum'
+    try:
+        weights = tuple(values)
+        if (len(weights) != 3 or any(not isfinite(w) or w < 0 for w in weights)
+                or not 0 < sum(weights) < float('inf')):
+            raise ValueError(message)
+    except TypeError as exc:
+        raise ValueError(message) from exc
+    return tuple(float(w) for w in weights)
 
 
 class GameCatalog:
@@ -99,7 +112,7 @@ class CurriculumConfig:
     ascension: int = 10
     run_fraction: float = 0.5
     boss_fraction: float = 0.2
-    boss_act_probs: tuple = (0.3, 0.45, 0.25)
+    boss_act_probs: tuple[float, float, float] = (0.3, 0.45, 0.25)
     boss_real_share: float = 0.75
     act1_fraction: float = 0.08
     act2_fraction: float = 0.47
@@ -118,6 +131,7 @@ class CurriculumConfig:
     boss_chain_share: float = 1.0
     failure_restart_frac: float = 0.0
     boss_loss_power: float = 0.0
+    adaptive_curriculum: bool = False
 
     @classmethod
     def for_character(cls, character, ascension=10):
@@ -202,7 +216,7 @@ class CombatCurriculum:
         self.progress = c.progress_init
         self.loss = {}
         self.loss_power = c.boss_loss_power
-        weights = np.asarray(c.boss_act_probs, dtype=float)
+        weights = np.asarray(validate_boss_act_probs(c.boss_act_probs))
         self.boss_act_probs = weights / weights.sum()
 
     def is_run_lane(self, lane, lanes):
@@ -233,10 +247,19 @@ class CombatCurriculum:
         probe_share = c.probe_share if probe_share is None else probe_share
         mix_fraction = c.mix_fraction if mix_fraction is None else mix_fraction
         mix_elite_share = c.mix_elite_share if mix_elite_share is None else mix_elite_share
-        second_share = c.second_boss_share if second_share is None else second_share
         chain_share = c.boss_chain_share if chain_share is None else chain_share
+        boss_act_probs = self.boss_act_probs
+        if c.adaptive_curriculum:
+            progress = float(np.clip(progress, 0, 1))
+            boss_act_probs = (1 - progress) * boss_act_probs + progress * np.array((0.05, 0.20, 0.75))
+            real_fractions = tuple((1 - progress) * base + progress * target
+                                   for base, target in zip(real_fractions, (0.04, 0.21, 0.40)))
+            if second_share is None:
+                second_share = progress * (c.second_boss_share or 0.35)
+        elif second_share is None:
+            second_share = c.second_boss_share
         if boss_fraction > 0 and r.random() < boss_fraction:
-            act = int(r.choice(3, p=self.boss_act_probs))
+            act = int(r.choice(3, p=boss_act_probs))
             if act == 2 and second_share > 0 and pools is not None and pools.boss2 and r.random() < second_share:
                 return self._real(pools.boss2, 'boss', weight_key=lambda e: ('b2', e['encounter']))
             share = real_share[act] if isinstance(real_share, (list, tuple)) else real_share
