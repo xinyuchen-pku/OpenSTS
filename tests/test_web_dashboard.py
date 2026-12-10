@@ -214,7 +214,7 @@ def test_static_assets_are_served_and_javascript_parses_when_node_is_available(t
     assert all(word not in html.replace("OpenSTS", "").casefold() for word in banned)
     assert html.count("OpenSTS Training Hub") == 3
     assert "Multi-Run Overview" in html and "A/B" not in html
-    assert 'href="/provenance.html">Provenance &amp; Settings</a>' in html
+    assert 'href="#provenance">Provenance &amp; Settings</a>' in html
     assert get_json(dashboard, "/api/overview")["title"] == "OpenSTS Training Hub"
     assets = Assets()
     assets.feed(body.decode())

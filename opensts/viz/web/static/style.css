@@ -164,11 +164,13 @@ main { margin-left: var(--sidebar-width); padding: 27px clamp(16px, 2.45vw, 40px
 .tooltip-row span { min-width: 0; overflow-wrap: anywhere }
 .tooltip-value { text-align: right; font: 11px/1.4 var(--mono); font-variant-numeric: tabular-nums }
 .tooltip-raw { color: var(--muted) }
-.table-wrap { min-width: 0; overflow: auto; }
+.table-wrap { min-width: 0; overflow-x: auto; -webkit-overflow-scrolling: touch }
 table { border-collapse: collapse; width: 100%; margin-top: 7px; font-size: 12px; font-variant-numeric: tabular-nums }
-th, td { text-align: left; border-bottom: 1px solid var(--line); padding: 7px 9px }
+th, td { text-align: left; border-bottom: 1px solid var(--line); padding: 7px 9px; vertical-align: top }
 th { color: var(--muted); font-weight: 600; white-space: nowrap }
-td { overflow-wrap: anywhere }
+td { overflow-wrap: break-word; word-break: normal }
+.archive .table-wrap td { white-space: nowrap }
+.archive .table-wrap td code { white-space: nowrap }
 tr:last-child td { border-bottom: 0 }
 tbody tr:hover { background: var(--hover) }
 table button { min-height: 25px; padding: 2px 7px; color: var(--accent) }
