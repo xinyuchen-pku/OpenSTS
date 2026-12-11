@@ -2,6 +2,7 @@
 
 from collections import deque
 from dataclasses import dataclass, field, fields, replace
+import json
 from math import isfinite
 import signal
 from time import monotonic
@@ -21,8 +22,43 @@ MAX_CONSECUTIVE_LANE_FAILURES = 16
 MODE_COMBAT, MODE_RUN = 0, 1
 # Compact protocol enum values.
 USE_POTION, DISCARD_POTION, MAP = 3, 4, 11
+REFERENCE_MAP = 1
 CREATURE, POTION, COMBAT_STAT, ALLY, ENEMY = 2, 6, 15, 1, 2
 ROOM_IDS = {"Monster": 1, "Elite": 2, "Boss": 3}
+ACTOR_GAE_OPTIONS = ("macro_lam", "two_clock_gae", "combat_fight_boot", "combat_fight_boot_map")
+COOP_EPISODE_METRICS = ("both_alive_win_rate", "single_survivor_win_rate", "p0_alive_rate", "p1_alive_rate",
+                        "p0_hp_frac", "p1_hp_frac", "team_hp_frac", "p0_deck", "p1_deck", "p0_gold", "p1_gold",
+                        "p0_deaths_mean", "p1_deaths_mean", "revives_mean", "p0_turns_mean", "p1_turns_mean")
+COOP_COMBAT_METRICS = ("combats_both_alive_rate", "combats_single_survivor_rate")
+COOP_TOTALS_WIDTH = 2 + len(COOP_EPISODE_METRICS) + len(COOP_COMBAT_METRICS)
+
+
+def add_coop_episode(totals, coop, win):
+    """Accumulate episode sums and combat counts before averaging across actors or ranks."""
+    p0_alive, p1_alive = coop["p0_alive"] == 1, coop["p1_alive"] == 1
+    p0_hp, p1_hp = coop["p0_hp"], coop["p1_hp"]
+    p0_max_hp, p1_max_hp = coop["p0_max_hp"], coop["p1_max_hp"]
+    episode = (1, win and p0_alive and p1_alive, win and p0_alive != p1_alive, p0_alive, p1_alive,
+               p0_hp / max(1, p0_max_hp), p1_hp / max(1, p1_max_hp), (p0_hp + p1_hp) / max(1, p0_max_hp + p1_max_hp),
+               coop["p0_deck"], coop["p1_deck"], coop["p0_gold"], coop["p1_gold"], coop["p0_deaths"], coop["p1_deaths"],
+               coop["revives"], coop["p0_turns"], coop["p1_turns"], coop["combats_both_alive"],
+               coop["combats_single_survivor"], coop["combats_total"])
+    if totals is None:
+        return list(episode)
+    for index, value in enumerate(episode):
+        totals[index] += value
+    return totals
+
+
+def coop_metrics(totals):
+    if totals is None or not totals[0]:
+        return {}
+    episodes, *sums, combats = totals
+    episode_values = sums[:len(COOP_EPISODE_METRICS)]
+    combat_values = sums[len(COOP_EPISODE_METRICS):]
+    return {"coop_episodes": int(episodes),
+            **{f"coop_{name}": value / episodes for name, value in zip(COOP_EPISODE_METRICS, episode_values, strict=True)},
+            **{f"coop_{name}": value / max(1, combats) for name, value in zip(COOP_COMBAT_METRICS, combat_values, strict=True)}}
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,6 +122,10 @@ class ActorSettings:
     run_hp_shaping: float = 0.0
     potion_free: tuple[str, ...] = ("POTION_SHAPED_ROCK",)
     adaptive_curriculum: bool = False
+    macro_lam: float = 0.95
+    two_clock_gae: bool = False
+    combat_fight_boot: bool = False
+    combat_fight_boot_map: bool = False
 
 
 def _room(spec):
@@ -282,6 +322,7 @@ class RolloutActor:
     def __init__(self, env, rows, model, settings, policy, on_recovery=None):
         self.env, self.rows, self.model, self.settings, self.policy = env, rows, model, settings, policy
         self.on_recovery = on_recovery
+        self.coop_totals = None
         streams = np.random.SeedSequence(settings.seed).spawn(settings.envs + 1)
         self.rng = np.random.default_rng(streams[0])
         self.scenarios = [np.random.default_rng(stream) for stream in streams[1:]]
@@ -532,6 +573,8 @@ class RolloutActor:
             terminal = True
         end = end or practice_end
         win = not stuck and (after.victory or (practice_end and combat_win and not chain))
+        if end and (coop := after.extra.get("coop")) is not None:
+            self.coop_totals = add_coop_episode(self.coop_totals, coop, after.victory and not stuck)
         instantaneous = (not practice and not before.in_combat and isinstance(after.extra.get("combat"), dict)
                          and (after.done or combat_win))
         if instantaneous:
@@ -658,6 +701,7 @@ class RolloutActor:
 
     def collect(self, count, version):
         rows, lanes = self.rows, self.settings.envs
+        self.coop_totals = None
         if not 0 <= count <= self.tail:
             raise ValueError("STS2 rollout does not fit its slot")
         if not count:
@@ -870,20 +914,96 @@ def rollout_future_labels(rows, transitions, count, lanes, horizon):
             i = j
 
 
-def gaussian_advantage(rows, count, lanes, gamma, gae_lambda):
+def _episode_starts(rows, order):
+    starts = np.ones(len(order), dtype=bool)
+    previous, current = order[:-1], order[1:]
+    starts[1:] = ((rows["lane_id"][previous] != rows["lane_id"][current]) |
+                  rows["episode_end"][previous] | rows["done"][previous])
+    return starts
+
+
+def fight_spans(rows, order, *, at_map, episode_starts=None):
+    """Return fight starts, last combat rows, and carry cuts in lane-sorted coordinates."""
+    if episode_starts is None:
+        episode_starts = _episode_starts(rows, order)
+    combat = rows["combat"][order]
+    run = rows["mode"][order] == MODE_RUN
+    same_fight = np.zeros(len(order), dtype=bool)
+    floor, stage = (rows["header"][:, word][order] for word in (7, 23))
+    same_fight[1:] = (~episode_starts[1:] & combat[:-1] & (floor[1:] == floor[:-1]) &
+                     (stage[1:] == stage[:-1]) & run[:-1])
+    post_fight = np.flatnonzero(combat[:-1] & run[:-1] & run[1:] & ~episode_starts[1:] &
+                               (~combat[1:] | ~same_fight[1:])) + 1
+    cuts = post_fight
+    if at_map and len(cuts):
+        # Include episode starts as sentinels so the search cannot cross a reset.
+        decisions = rows["decision_kind"][order]
+        targets = np.append(np.flatnonzero(episode_starts | combat | (decisions == MAP) |
+                                          (decisions == REFERENCE_MAP)), len(order))
+        cuts = targets[np.searchsorted(targets, post_fight)]
+        keep = ~np.append(episode_starts, True)[cuts]
+        post_fight, cuts = post_fight[keep], cuts[keep]
+    starts = np.flatnonzero(combat & run & ~same_fight)
+    last = post_fight - 1
+    return starts[np.searchsorted(starts, last, side="right") - 1], last, cuts
+
+
+def _backward_gae(advantage, order, lengths, delta, continuation, discount, cuts=None):
+    ends = lengths.cumsum()
+    carry = np.zeros(len(lengths), dtype=np.float32)
+    for offset in range(1, int(lengths.max(initial=0)) + 1):
+        active = lengths >= offset
+        batch = order[ends[active] - offset]
+        step = delta[batch] + discount * carry[active] * continuation[batch]
+        advantage[batch] = step
+        carry[active] = step if cuts is None else np.where(cuts[batch], 0, step)
+
+
+def _macro_advantage(rows, order, episode_starts, lanes, macro_lam):
+    macro = np.flatnonzero(~rows["combat"][order] & (rows["mode"][order] == MODE_RUN))
+    if not len(macro):
+        return
+    count = len(order)
+    ends = np.append(np.flatnonzero(episode_starts[1:]) + 1, count)
+    episode_end = ends[np.searchsorted(ends, macro, side="right")]
+    next_macro = np.append(macro[1:], count)
+    continues = next_macro < episode_end
+    stop = np.minimum(next_macro, episode_end)
+    rewards = np.append(0, np.cumsum(rows["reward"][order], dtype=np.float64))
+    last = order[episode_end - 1]
+    boot = np.where(rows["done"][last], 0, rows["next_value"][last])
+    boot[continues] = rows["value"][order[next_macro[continues]]]
+    indices = order[macro]
+    delta = (rewards[stop] - rewards[macro] + boot - rows["value"][indices]).astype(np.float32)
+    lengths = np.bincount(rows["lane_id"][indices], minlength=lanes)
+    advantage = np.empty(len(macro), dtype=np.float32)
+    _backward_gae(advantage, np.arange(len(macro)), lengths, delta, continues, macro_lam)
+    rows["advantage"][indices] = advantage
+
+
+def gaussian_advantage(rows, count, lanes, gamma, gae_lambda, *, macro_lam=0.95, two_clock_gae=False,
+                       combat_fight_boot=False, combat_fight_boot_map=False):
     # Group indices by lane while preserving the time order within each lane.
     lane_ids = rows["lane_id"][:count]
     order = np.argsort(lane_ids, kind="stable")
     lengths = np.bincount(lane_ids, minlength=lanes)
-    ends = lengths.cumsum()
     delta = rows["reward"][:count] + gamma * rows["next_value"][:count] * ~rows["done"][:count] - rows["value"][:count]
-    carry = np.zeros(lanes, dtype=np.float32)
-    for offset in range(1, int(lengths.max()) + 1):
-        active = lengths >= offset
-        batch = order[ends[active] - offset]
-        carry[active] = delta[batch] + gamma * gae_lambda * carry[active] * ~rows["episode_end"][batch]
-        rows["advantage"][batch] = carry[active]
+    continuation = ~(rows["episode_end"][:count] | rows["done"][:count])
+    episode_starts = _episode_starts(rows, order) if two_clock_gae or combat_fight_boot else None
+    cuts = None
+    if combat_fight_boot:
+        _, _, cut = fight_spans(rows, order, at_map=combat_fight_boot_map, episode_starts=episode_starts)
+        cuts = np.zeros(count, dtype=bool)
+        cuts[order[cut]] = True
+    _backward_gae(rows["advantage"], order, lengths, delta, continuation, gamma * gae_lambda, cuts)
+    if two_clock_gae:
+        _macro_advantage(rows, order, episode_starts, lanes, macro_lam)
     rows["returns"][:count] = rows["advantage"][:count] + rows["value"][:count]
+
+
+def rollout_advantages(rows, count, lanes, settings):
+    gaussian_advantage(rows, count, lanes, settings.gamma, settings.gae_lambda,
+                       **{key: getattr(settings, key) for key in ACTOR_GAE_OPTIONS})
 
 
 def local_worker(runtime, binary, model_config, settings, ring_spec, slot, policy_model, connection, banks=1):
@@ -923,5 +1043,8 @@ def local_worker(runtime, binary, model_config, settings, ring_spec, slot, polic
             bank, version = divmod(version, 2**32)
             actor.rows, actor.policy = bank_rows[bank], policies[bank]
             pool_size = actor.collect(count, version)
-            gaussian_advantage(actor.rows, count, settings.envs, settings.gamma, settings.gae_lambda)
-            connection.send_bytes(ROLLOUT_TOKEN.pack(slot, count, (version << 32) | pool_size))
+            rollout_advantages(actor.rows, count, settings.envs, settings)
+            token = ROLLOUT_TOKEN.pack(slot, count, (version << 32) | pool_size)
+            if getattr(actor, "coop_totals", None) is not None:
+                token += json.dumps({"coop_totals": actor.coop_totals}, separators=(",", ":")).encode()
+            connection.send_bytes(token)

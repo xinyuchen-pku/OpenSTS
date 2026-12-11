@@ -16,8 +16,86 @@ from opensts.env.backends.sts2_protocol import STS2Frame
 from opensts.env.shm_ring import RolloutShmRing, _rollout_layout, rollout_fields
 from opensts.models.sts2_entity_transformer import STS2ModelConfig
 from opensts.trainers.sts2_curriculum import CombatCurriculum, CurriculumConfig, GameCatalog, SnapshotPools
-from opensts.trainers.sts2_rollout import (ActorSettings, RolloutActor, FutureObservation, future_labels,
+from opensts.trainers.sts2_rollout import (MAP, MODE_COMBAT, MODE_RUN, ActorSettings, RolloutActor,
+                                          FutureObservation, future_labels, fight_spans,
                                           rollout_future_labels, gaussian_advantage)
+
+
+def gae_rows(count):
+    rows = {key: np.zeros((count, *shape), dtype=dtype) for key, (dtype, shape) in rollout_fields(2, 2).items()}
+    rows["mode"].fill(MODE_RUN)
+    return rows
+
+
+@pytest.mark.parametrize("terminal", [False, True])
+def test_two_clock_gae_aggregates_fifty_combat_steps(terminal):
+    rows = gae_rows(54)
+    rows["combat"][1:51] = True
+    rows["combat"][52:] = True
+    rows["reward"][[0, 50, 51, 53]] = [2, 10, 4, 3]
+    rows["value"][[0, 51]] = [1, 2]
+    rows["next_value"][:-1] = rows["value"][1:]
+    rows["next_value"][-1] = 8
+    rows["done"][-1] = terminal
+    rows["episode_end"][-1] = True  # Also bootstrap a time-limit truncation.
+    gamma, combat_lam, macro_lam = 0.9, 0.8, 0.6
+    gaussian_advantage(rows, 54, 1, gamma, combat_lam)
+    standard = rows["advantage"].copy()
+    gaussian_advantage(rows, 54, 1, gamma, combat_lam, two_clock_gae=True, macro_lam=macro_lam)
+    tail = 4 + 3 + (0 if terminal else 8) - 2
+    np.testing.assert_allclose(rows["advantage"][[0, 51]], [2 + 10 + 2 - 1 + macro_lam * tail, tail])
+    np.testing.assert_array_equal(rows["advantage"][rows["combat"]], standard[rows["combat"]])
+    assert rows["advantage"][0] > standard[0] + 10  # Stepwise GAE almost erases the reward at step 50.
+    np.testing.assert_allclose(rows["returns"], rows["advantage"] + rows["value"])
+
+
+def test_two_clock_gae_keeps_lanes_episodes_and_practice_separate():
+    rows = gae_rows(10)
+    rows["lane_id"][:] = [0, 1] * 5
+    rows["mode"][1::2] = MODE_COMBAT
+    rows["combat"][[2, 4, 5, 8, 9]] = True
+    rows["episode_end"][[4, 7]] = True
+    rows["done"][7] = True
+    rows["next_value"][[4, 8]] = [3, 4]
+    rows["reward"][:] = np.arange(10)
+    gaussian_advantage(rows, 10, 2, 0.5, 0.5)
+    practice = rows["advantage"][1::2].copy()
+    gaussian_advantage(rows, 10, 2, 0.5, 0.5, two_clock_gae=True, combat_fight_boot=True,
+                       combat_fight_boot_map=True)
+    np.testing.assert_array_equal(rows["advantage"][1::2], practice)
+    np.testing.assert_allclose(rows["advantage"][[0, 6]], [0 + 2 + 4 + 3, 6 + 8 + 4])
+
+
+@pytest.mark.parametrize("map_kind", [1, MAP])
+@pytest.mark.parametrize("at_map", [False, True])
+def test_fight_cuts_after_advantage_at_map_or_next_fight(map_kind, at_map):
+    rows = gae_rows(15)
+    rows["combat"][[0, 1, 5, 6, 9, 10, 11, 12]] = True
+    rows["header"][10:, 7] = 1   # Floor change while staying in combat.
+    rows["header"][11:, 23] = 1   # Stage change while staying in combat.
+    rows["decision_kind"][[4, 14]] = map_kind
+    rows["episode_end"][13] = True  # No map or next fight after step 12 in this episode.
+    rows["reward"][:] = np.arange(1, 16)
+    rows["value"][:] = np.arange(15) * 2
+    rows["next_value"][:-1] = rows["value"][1:]
+    rows["next_value"][[13, 14]] = [55, 60]
+    rows["done"][14] = rows["episode_end"][14] = True
+    gamma, lam = 0.75, 0.8
+    cuts = [4, 9, 10, 11] if at_map else [2, 7, 10, 11, 13]
+    start, last, actual = fight_spans(rows, np.arange(15), at_map=at_map)
+    np.testing.assert_array_equal(actual, cuts)
+    np.testing.assert_array_equal(start, [0, 5, 9, 10] if at_map else [0, 5, 9, 10, 11])
+    np.testing.assert_array_equal(last, [1, 6, 9, 10] if at_map else [1, 6, 9, 10, 12])
+    delta = rows["reward"] + gamma * rows["next_value"] * ~rows["done"] - rows["value"]
+    expected = np.empty(15)
+    carry = 0
+    for step in reversed(range(15)):
+        expected[step] = delta[step] + (0 if rows["episode_end"][step] else gamma * lam * carry)
+        carry = 0 if step in cuts else expected[step]
+    gaussian_advantage(rows, 15, 1, gamma, lam, combat_fight_boot=True, combat_fight_boot_map=at_map)
+    np.testing.assert_allclose(rows["advantage"], expected)
+    np.testing.assert_allclose(rows["advantage"][np.array(cuts) - 1], delta[np.array(cuts) - 1])
+    assert rows["advantage"][cuts[0]] != 0  # The cut row itself still gets an advantage.
 
 
 @pytest.fixture

@@ -27,8 +27,9 @@ from opensts.trainers.fast_ddp_trainer import (FastSTS2Config, LocalActors, Roll
                                               _tensor_batch, _warmup_compiled_learner, archive_checkpoint,
                                               collect_statistics, evaluate, masked_ppo_loss, ppo_update)
 from opensts.trainers.gpu_policy_server import GPUInferenceServer
-from opensts.trainers.sts2_rollout import (ActorSettings, CPUInference, INFER, MAX_CONSECUTIVE_LANE_FAILURES,
-                                           RECOVER, RolloutActor, encounter_weight, gaussian_advantage)
+from opensts.trainers.sts2_rollout import (MAP, MODE_COMBAT, MODE_RUN, ActorSettings, CPUInference, INFER,
+                                           MAX_CONSECUTIVE_LANE_FAILURES, RECOVER, RolloutActor,
+                                           encounter_weight, gaussian_advantage, rollout_advantages)
 from opensts.viz.web.server import Dashboard
 
 
@@ -415,7 +416,8 @@ def test_remote_adaptive_actor_reports_progress(runtime, tmp_path):
             for version, chunk in enumerate(chunks)] == pytest.approx([0, .02])
 
 
-def test_remote_gpu_inference_over_socketpair(runtime, tmp_path, monkeypatch):
+@pytest.mark.parametrize("two_clock", [False, True])
+def test_remote_gpu_inference_over_socketpair(runtime, tmp_path, monkeypatch, two_clock):
     from concurrent.futures import ThreadPoolExecutor
     import socket
     from unittest.mock import Mock
@@ -441,7 +443,8 @@ def test_remote_gpu_inference_over_socketpair(runtime, tmp_path, monkeypatch):
     options = STS2ModelConfig(vocab_size=32, d_model=16, n_layers=1, n_heads=2, max_tokens=8, max_actions=4)
     config = FastSTS2Config(str(tmp_path), model=options, actors=1, envs_per_actor=2, batch_steps=24,
                             remote_port=24000, remote_token_file=str(token_path), remote_inference="gpu",
-                            async_collect=False, gamma=0.72, gae_lambda=0.61, worker_timeout=10)
+                            async_collect=False, gamma=0.72, gae_lambda=0.61, worker_timeout=10, macro_lam=0.3,
+                            two_clock_gae=two_clock, combat_fight_boot=two_clock, combat_fight_boot_map=two_clock)
     seen = []
 
     def model(header, *fields):
@@ -460,7 +463,7 @@ def test_remote_gpu_inference_over_socketpair(runtime, tmp_path, monkeypatch):
         with sts2_remote.RemoteCollectorServer(config, remote_infer=remote_infer) as server:
             actor = threads.submit(sts2_remote._collector_worker, "localhost", 24000, token_path, runtime[1], 2, 10)
             server.thread.join(timeout=10)
-            monkeypatch.setattr(fast_ddp_trainer, "gaussian_advantage",
+            monkeypatch.setattr(fast_ddp_trainer, "rollout_advantages",
                                 Mock(side_effect=AssertionError("learner recomputed remote GAE")))
             actors = LocalActors.__new__(LocalActors)
             actors.config, actors.stream = config, None
@@ -484,7 +487,7 @@ def test_remote_gpu_inference_over_socketpair(runtime, tmp_path, monkeypatch):
     np.testing.assert_allclose(rows["value"], rows["header"][:, 13] / 4)
     assert np.any(rows["next_value"])
     expected = {key: row.copy() for key, row in rows.items()}
-    gaussian_advantage(expected, count, lanes, config.gamma, config.gae_lambda)
+    rollout_advantages(expected, count, lanes, config)
     assert np.any(expected["advantage"])
     for key in ("advantage", "returns"):
         np.testing.assert_array_equal(rows[key], expected[key])
@@ -493,6 +496,174 @@ def test_remote_gpu_inference_over_socketpair(runtime, tmp_path, monkeypatch):
 def rollout_arrays(model, count):
     return {field: np.zeros((count, *shape), dtype=dtype) for field, (dtype, shape) in
             rollout_fields(model.max_tokens, model.max_actions).items()}
+
+
+def _fight_center_fixture(acts, last_advantage, mode=MODE_RUN):
+    # Three combat decisions, a reward decision, and the map decision at the cut.
+    count = 5 * len(acts)
+    rows = rollout_arrays(STS2ModelConfig(max_tokens=2, max_actions=2), count)
+    rows["combat"][:] = np.tile([True, True, True, False, False], len(acts))
+    rows["mode"][:] = mode
+    rows["header"][:, 6] = np.repeat(acts, 5)
+    rows["header"][::5, 6] = 2  # Act is read from the last combat row.
+    rows["header"][:, 7] = np.repeat(np.arange(len(acts)), 5)
+    rows["decision_kind"][4::5] = MAP
+    rows["advantage"][:] = np.repeat(last_advantage, 5) + np.tile([4, 2, 0, 10, 20], len(acts))
+    rows["returns"][:] = rows["advantage"] + np.arange(count)
+    return rows
+
+
+def test_fight_end_center_combines_actors_and_ranks_before_correcting_targets(monkeypatch):
+    from opensts.trainers import fast_ddp_trainer as trainer
+
+    first = _fight_center_fixture([0] * 8 + [1] * 8, [2.0] * 8 + [14.0] * 8)
+    second = _fight_center_fixture([0] * 8 + [1] * 7 + [2] * 2, [6.0] * 8 + [14.0] * 7 + [10.0] * 2)
+    practice = _fight_center_fixture([0], [100.0], mode=MODE_COMBAT)
+    incomplete = _fight_center_fixture([1], [100.0])
+    incomplete["episode_end"][3] = True  # Map is in the next episode.
+    discount = 0.5
+    batches = [first, second, practice, incomplete]
+    for rows in batches[:2]:  # Match the collector path for some batches.
+        rows["_fight_center"] = trainer._fight_center_rows(rows, discount)
+    adv, ret = (torch.from_numpy(np.concatenate([rows[key] for rows in batches]))
+                for key in ("advantage", "returns"))
+    original_adv, original_ret = adv.clone(), ret.clone()
+
+    def sum_over_ranks(local):
+        # Act 0 has exactly 32 fights globally, act 1 has 31, and
+        # act 2 clears the threshold with most fights on a different rank.
+        torch.testing.assert_close(local, torch.tensor([[64., 210., 20.], [16., 15., 2.]]))
+        return local + torch.tensor([[192., 224., 300.], [16., 16., 30.]])
+
+    reducer = Mock(side_effect=sum_over_ranks)
+    monkeypatch.setattr(trainer, "_global_sum", reducer)
+    trainer.fight_end_center(adv, ret, batches, discount)
+    expected = torch.zeros_like(adv).view(-1, 5)
+    expected[:8, :3] = torch.tensor([2., 4., 8.])
+    expected[16:24, :3] = torch.tensor([2., 4., 8.])
+    expected[31:33, :3] = torch.tensor([2.5, 5., 10.])
+    torch.testing.assert_close(adv, original_adv - expected.flatten())
+    torch.testing.assert_close(ret, original_ret - expected.flatten())
+    reducer.assert_called_once()
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_ppo_normalizes_globally_with_optional_separate_combat_and_macro_groups(tmp_path, monkeypatch, split):
+    from opensts.trainers import fast_ddp_trainer as trainer
+
+    options = STS2ModelConfig(vocab_size=16, d_model=8, n_layers=1, n_heads=1, max_tokens=2, max_actions=2)
+    model = STS2EntityTransformer(options)
+    cfg = FastSTS2Config(str(tmp_path), model=options, split_adv_norm=split, batch_steps=8,
+                         minibatch=8, epochs=1, target_kl=0)
+    rows = rollout_arrays(options, 4)
+    rows["advantage"][:] = [100, 0, 102, 2]
+    rows["combat"][:] = [True, False, True, False]
+    # The other rank has different moments. Normalizing locally would fail.
+    remote = torch.tensor([108., 110., 6., 8.])
+    remote_combat = torch.tensor([True, True, False, False])
+    combined = torch.cat((torch.from_numpy(rows["advantage"].copy()), remote))
+    combat = torch.cat((torch.from_numpy(rows["combat"]), remote_combat))
+    expected = combined.clone()
+    for group in (combat, ~combat) if split else (torch.ones_like(combat),):
+        values = combined[group]
+        expected[group] = (values - values.mean()) / values.std(unbiased=False)
+        assert expected[group].mean().item() == pytest.approx(0, abs=1e-6)
+        assert expected[group].std(unbiased=False).item() == pytest.approx(1)
+
+    global_sum = trainer._global_sum
+    reductions = []
+
+    def reduce_moments(value):
+        reductions.append(value.shape)
+        if len(reductions) > 1:
+            return global_sum(value)
+        if split:
+            macro, fight = remote[~remote_combat], remote[remote_combat]
+            return value + value.new_tensor([[macro.sum(), fight.sum()],
+                                             [macro.square().sum(), fight.square().sum()], [2, 2]])
+        return value + value.new_tensor([remote.sum(), remote.square().sum(), 4])
+
+    loss = trainer.masked_ppo_loss
+
+    def check_advantage(output, actions, logp, advantage, returns, valid, *args, **kwargs):
+        torch.testing.assert_close(advantage[valid].sort().values, expected[:4].sort().values)
+        return loss(output, actions, logp, advantage, returns, valid, *args, **kwargs)
+
+    monkeypatch.setattr(trainer, "_global_sum", reduce_moments)
+    monkeypatch.setattr(trainer, "masked_ppo_loss", check_advantage)
+    optimizer = trainer._optimizer_for(model, cfg)
+    _, steps = ppo_update(model, model, optimizer, ExponentialMovingAverage(model), [rows],
+                          cfg, torch.device("cpu"), 2, False)
+    assert steps == 1 and reductions[0] == ((3, 2) if split else (3,))
+
+
+@pytest.mark.parametrize("all_combat", [False, True])
+def test_split_advantage_normalization_handles_an_absent_group(all_combat):
+    from opensts.trainers.fast_ddp_trainer import _normalize_advantages
+
+    adv = torch.tensor([99_998., 100_000., 100_002.])
+    count = _normalize_advantages(adv, torch.full((3,), all_combat))
+    assert count.item() == 3
+    assert adv.mean().item() == pytest.approx(0)
+    assert adv.std(unbiased=False).item() == pytest.approx(1)
+
+
+def _fight_center_ddp_rank(rank, directory, rendezvous):
+    from datetime import timedelta
+    from unittest.mock import patch
+
+    from opensts.trainers import fast_ddp_trainer as trainer
+
+    torch.set_num_threads(1)
+    torch.distributed.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2,
+                                         timeout=timedelta(seconds=15))
+    try:
+        options = STS2ModelConfig(d_model=8, n_layers=1, n_heads=1, max_tokens=2, max_actions=2)
+        model = STS2EntityTransformer(options)
+        learner = torch.nn.parallel.DistributedDataParallel(model)
+        cfg = FastSTS2Config(directory, model=options, batch_steps=160, minibatch=160, epochs=1,
+                             target_kl=0, gamma=0.8, gae_lambda=0.625, combat_fight_boot=True,
+                             combat_fight_boot_map=True, combat_fight_center=True, split_adv_norm=True)
+        batches = [_fight_center_fixture([0] * 8, [2. + 4 * rank] * 8) for _ in range(2)]
+        for rows in batches:
+            rows["cand_mask"].fill(True)
+        correction = torch.tensor([1., 2., 4., 0., 0.])
+        # The global mean of the fight-end advantages is 4, even though
+        # neither rank by itself meets the 32-fight threshold.
+        corrected = torch.tensor([6., 4., 2., 12., 22.]) - correction
+        expected = corrected + 4 * rank
+        for group in (slice(0, 3), slice(3, 5)):
+            values = torch.cat((corrected[group], corrected[group] + 4))
+            expected[group] = (expected[group] - values.mean()) / values.std(unbiased=False)
+        expected_returns = torch.cat([torch.from_numpy(rows["returns"]) - correction.repeat(8)
+                                      for rows in batches])
+        loss = trainer.masked_ppo_loss
+
+        def check_targets(output, actions, logp, advantage, returns, valid, *args, **kwargs):
+            torch.testing.assert_close(advantage[valid].sort().values, expected.repeat(16).sort().values)
+            torch.testing.assert_close(returns[valid].sort().values, expected_returns.sort().values)
+            return loss(output, actions, logp, advantage, returns, valid, *args, **kwargs)
+
+        optimizer = trainer._optimizer_for(model, cfg)
+        with patch.object(trainer, "masked_ppo_loss", check_targets):
+            _, steps = ppo_update(model, learner, optimizer, ExponentialMovingAverage(model), batches, cfg,
+                                  torch.device("cpu"), 2, False)
+        assert steps == 1
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="PyTorch Gloo is unavailable")
+def test_ppo_centers_and_normalizes_before_loss_on_two_ranks(tmp_path):
+    import socket
+
+    with socket.socket() as listener:
+        try:
+            listener.bind(("127.0.0.1", 0))
+        except PermissionError:
+            pytest.skip("Loopback sockets are disabled by the test sandbox")
+    torch.multiprocessing.spawn(_fight_center_ddp_rank,
+                                args=(str(tmp_path), (tmp_path / "rendezvous").as_uri()), nprocs=2)
 
 
 @pytest.mark.parametrize("act_offset, train_reach, eval_reach", [(0, (5, 2), (5, 2)), (1, (4, 1), (7, 4))])
@@ -1439,6 +1610,34 @@ def test_reproduction_cli_preset_and_explicit_overrides(runtime, tmp_path, monke
     assert override.actor_settings(0).act2_elite_share == 0.25
     assert override.actor_binary.allow_checkpoints and override.actor_binary.snapshots
     assert (override.actor_settings(0).failure_fraction, override.actor_settings(0).pool_size) == (0.2, 256)
+
+
+def test_gae_cli_preset_and_explicit_overrides(runtime, tmp_path, monkeypatch):
+    from opensts.cli import main
+    from opensts.trainers import sts2_cli
+
+    trainer = Mock()
+    monkeypatch.setattr(sts2_cli, "FastSTS2Trainer", trainer)
+    command = ["train-sts2", "--runtime-manifest", str(runtime[0]), "--run-dir", str(tmp_path)]
+    flags = ["two-clock-gae", "combat-fight-boot", "combat-fight-boot-map", "combat-fight-center", "split-adv-norm"]
+    for reproduction, override in ((False, False), (True, False), (False, True), (True, True)):
+        options = ["--reproduction"] if reproduction else []
+        if override:
+            prefix = "--no-" if reproduction else "--"
+            options += [prefix + flag for flag in flags] + ["--macro-lam", "0.4"]
+        enabled = reproduction != override
+        assert main(command + options) == 0
+        cfg = trainer.call_args.args[0]
+        assert all(getattr(cfg, flag.replace("-", "_")) is enabled for flag in flags)
+        assert cfg.center_fight_ends is enabled
+        settings = cfg.actor_settings(0)
+        assert all(getattr(settings, flag.replace("-", "_")) is enabled for flag in flags[:3])
+        assert settings.macro_lam == cfg.macro_lam == (0.4 if override else 0.95)
+
+    for prerequisite in ("combat_fight_boot", "combat_fight_boot_map"):
+        assert not FastSTS2Config(str(tmp_path), reproduction=True, **{prerequisite: False}).center_fight_ends
+    with pytest.raises(ValueError, match="macro_lam"):
+        FastSTS2Config(str(tmp_path), macro_lam=float("nan"))
 
 
 @pytest.mark.parametrize("reproduction", [False, True])

@@ -19,11 +19,14 @@ import torch
 from ..env.backends.sts2_csharp import STS2BinaryConfig, STS2PipelinedVecEnv
 from ..env.shm_ring import OBS_FIELDS, ROLLOUT_TOKEN, rollout_fields
 from ..models.sts2_entity_transformer import STS2EntityTransformer, STS2ModelConfig
-from .sts2_rollout import ActorSettings, CPUInference, COLLECT, INFER, RolloutActor, gaussian_advantage
+from .sts2_rollout import (ACTOR_GAE_OPTIONS, COOP_TOTALS_WIDTH, ActorSettings, CPUInference, COLLECT, INFER, RolloutActor,
+                           rollout_advantages)
 
 _MAGIC = b"OPENSTS-COLLECT-2\0"
 _LENGTH = Struct("<I")
 _PROGRESS = Struct("<d")
+_COOP_COLLECT = 3  # Completion with co-op totals after the regular rollout arrays.
+_COOP_TOTALS = Struct(f"<{COOP_TOTALS_WIDTH}d")
 _INFERENCE_OUTPUTS = ("value", "action", "logp")
 
 
@@ -97,13 +100,15 @@ class RemoteGPUInference:
 
 
 class RemoteCollectorServer:
-    def __init__(self, config, rank=0, *, remote_infer=None):
+    def __init__(self, config, rank=0, *, remote_infer=None, content_table=None):
         self.config = config
         self.world = len(config.device_list)
         if not 0 <= rank < self.world:
             raise ValueError("Invalid STS2 collector rank")
         self.remote_inference = config.resolved_remote_inference(torch.device(config.device_list[rank]))
         self.remote_infer = remote_infer
+        self.content_table = (content_table.detach().to(device="cpu", dtype=torch.float32).contiguous().numpy()
+                              if content_table is not None and self.remote_inference == "cpu" else None)
         self.scratch = threading.local()
         self.capacity = config.remote_actors_per_rank
         self.token = read_token(config.remote_token_file)
@@ -152,13 +157,26 @@ class RemoteCollectorServer:
                 if not settings.adaptive_curriculum:
                     # Keep the default handshake usable by existing collectors.
                     del actor_config["adaptive_curriculum"]
+                for option in ACTOR_GAE_OPTIONS:
+                    enabled = settings.two_clock_gae if option == "macro_lam" else actor_config[option]
+                    if self.remote_inference == "cpu" or not enabled:
+                        del actor_config[option]
                 capacity = self.config.batch_steps // self.world
+                model_config = asdict(self.config.model)
+                binary_config = asdict(self.config.actor_binary)
+                if not model_config["obs_coop"]:
+                    del model_config["obs_coop"]
+                if binary_config["players"] == 1:
+                    del binary_config["players"]
+                content = ({"content_width": self.content_table.shape[1]} if self.content_table is not None else {})
                 connection.sendall(hmac.digest(self.token, b"learner:" + challenge, "sha256"))
-                _send_json(connection, {"model": asdict(self.config.model), "binary": asdict(self.config.actor_binary),
-                                        "actor": actor_config, "capacity": capacity,
+                _send_json(connection, {"model": model_config, "binary": binary_config, "actor": actor_config,
+                                        "capacity": capacity, **content,
                                         "remote_inference": self.remote_inference, "gamma": self.config.gamma,
                                         "gae_lambda": self.config.gae_lambda})
                 connection.settimeout(self.config.worker_timeout)
+                if self.content_table is not None:
+                    _send_array(connection, self.content_table)
                 with self.lock:
                     self.sessions[identity] = connection
                     self.seats[identity] = seat
@@ -186,7 +204,7 @@ class RemoteCollectorServer:
                 self.remote_infer(worker_slot, scratch, 0, size, bootstrap)
                 for field in _INFERENCE_OUTPUTS[:1] if bootstrap else _INFERENCE_OUTPUTS:
                     _send_array(connection, scratch[field][:size])
-            if operation != COLLECT or size != count or metadata >> 32 != version:
+            if operation not in (COLLECT, _COOP_COLLECT) or size != count or metadata >> 32 != version:
                 raise ValueError("Remote STS2 rollout size or version did not match")
             rows = _arrays(self.config.model, count)
             for array in rows.values():
@@ -196,6 +214,11 @@ class RemoteCollectorServer:
                 if not 0 <= progress <= 1:
                     raise ValueError("Invalid remote STS2 curriculum progress")
                 rows["_curriculum_progress"] = progress
+            if operation == _COOP_COLLECT:
+                coop_totals = _COOP_TOTALS.unpack(_read(connection, _COOP_TOTALS.size))
+                if not (1 <= coop_totals[0] <= count and np.isfinite(coop_totals).all()):
+                    raise ValueError("Invalid remote STS2 co-op totals")
+                rows["_coop_totals"] = coop_totals
             _valid_rows(rows, self.config, version)
             if worker_slot is not None and not all(np.isfinite(rows[key]).all() for key in ("advantage", "returns")):
                 raise ValueError("Remote STS2 collector returned non-finite GAE")
@@ -310,9 +333,15 @@ def _collector_session(connection, token, runtime, lanes):
     weights = ()
     if inference == "gpu":
         policy = RemoteGPUInference(connection, rows)
-        gamma, gae_lambda = handshake["gamma"], handshake["gae_lambda"]
     else:
-        model = STS2EntityTransformer(config)
+        content_table = None
+        if (width := handshake.get("content_width")) is not None:
+            if type(width) is not int or width < 1:
+                raise ValueError("Invalid remote STS2 content table width")
+            features = np.empty((config.vocab_size, width), dtype=np.float32)
+            _read_into(connection, features)
+            content_table = torch.from_numpy(features)
+        model = STS2EntityTransformer(config, content_table=content_table)
         weights = [tensor.detach().numpy() for tensor in model.state_dict().values()]
         policy = CPUInference(model, rows, settings.action_seed)
     with STS2PipelinedVecEnv(runtime, binary, settings.envs) as env:
@@ -328,15 +357,18 @@ def _collector_session(connection, token, runtime, lanes):
                 _read_into(connection, array)
             pool_size = actor.collect(count, version)
             if inference == "gpu":
-                gaussian_advantage(rows, count, settings.envs, gamma, gae_lambda)
+                rollout_advantages(rows, count, settings.envs, settings)
             else:
                 rows["advantage"][:count].fill(0)
                 rows["returns"][:count].fill(0)
-            connection.sendall(ROLLOUT_TOKEN.pack(COLLECT, count, (version << 32) | pool_size))
+            completion = COLLECT if actor.coop_totals is None else _COOP_COLLECT
+            connection.sendall(ROLLOUT_TOKEN.pack(completion, count, (version << 32) | pool_size))
             for array in rows.values():
                 _send_array(connection, array[:count])
             if settings.adaptive_curriculum:
                 connection.sendall(_PROGRESS.pack(actor.curriculum.progress))
+            if actor.coop_totals is not None:
+                connection.sendall(_COOP_TOTALS.pack(*actor.coop_totals))
 
 
 def run_collector(host, port, token_path, runtime, actors=1, lanes=None, connect_timeout=15.0, world_size=1):

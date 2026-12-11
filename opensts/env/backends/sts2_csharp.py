@@ -169,8 +169,11 @@ class STS2BinaryConfig:
     character: str = "IRONCLAD"
     ascension: int = 10
     fast_reset_reuse: int = 1
+    players: int = 1
 
     def __post_init__(self):
+        if type(self.players) is not int or self.players < 1:
+            raise ValueError("STS2 players must be a positive integer")
         if type(self.fast_reset_reuse) is not int or self.fast_reset_reuse < 1:
             raise ValueError("STS2 fast_reset_reuse must be a positive integer")
         if not 0 < self.timeout < float("inf"):
@@ -193,6 +196,8 @@ class STS2BinaryHost:
         env = {**os.environ, **runtime.environment, **{f"STS2_{key.upper()}": str(int(value))
                                                        for key, value in self._options.items()}}
         env["OPENSTS_FAST_RESET_REUSE"] = str(self.config.fast_reset_reuse)
+        if self.config.players > 1:
+            env["OPENSTS_PLAYERS"] = str(self.config.players)
         self._process = subprocess.Popen(runtime.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                          bufsize=0, env=env)
         try:
@@ -225,6 +230,8 @@ class STS2BinaryHost:
                                           "ascension": self.config.ascension} | params
                 if self.config.fast_reset_reuse > 1:
                     params["fast_reset_reuse"] = self.config.fast_reset_reuse
+                if self.config.players > 1:
+                    params["players"] = self.config.players
             request = json.dumps({"op": op, **params}, separators=(",", ":"), allow_nan=False).encode() + b"\n"
         self._deadline = monotonic() + self.config.timeout
         try:

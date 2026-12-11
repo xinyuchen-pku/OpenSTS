@@ -1,8 +1,10 @@
 """Fixed-size policy for compact STS2 entity and action tables."""
 
+from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
 import os
+from pathlib import Path
 from typing import NamedTuple
 
 import torch
@@ -43,6 +45,7 @@ class STS2ModelConfig:
     obs_v18: bool = False
     obs_v19: bool = False
     future_content: bool = False
+    obs_coop: bool = False
 
     @classmethod
     def reproduction(cls, **overrides):
@@ -114,6 +117,86 @@ def _squash(values: Tensor) -> Tensor:
     return values.sign() * values.abs().clamp_max(1e4).log1p()
 
 
+def load_content_table_file(path: str | Path) -> tuple[Tensor, list[str] | None]:
+    """Load vocabulary features and their optional column names from a local file."""
+    payload = torch.load(Path(path).expanduser(), map_location="cpu", weights_only=True)
+    table = payload.get("table") if isinstance(payload, Mapping) else payload
+    names = payload.get("names") if isinstance(payload, Mapping) else None
+    if not isinstance(table, Tensor) or table.ndim != 2 or not all(table.shape):
+        raise ValueError("The STS2 content table must be a nonempty two-dimensional tensor")
+    if names is not None and not _valid_content_names(names, table.shape[1]):
+        raise ValueError("The STS2 content table must have one unique name per feature column")
+    return table.detach().float().contiguous(), names
+
+
+def _valid_content_names(names, width):
+    return (isinstance(names, (list, tuple)) and len(names) == width
+            and all(isinstance(name, str) for name in names) and len(set(names)) == width)
+
+
+_PRETRAINED_HEADS = {"dec_emb": "decision_emb", "cand_mlp_m": "cand_mlp_macro",
+                     "value_mlp_m": "value_mlp_macro", "kind_x": "kind_ext"}
+_PRETRAINED_BLOCK = {"norm1": "norm", "self_attn.in_proj_weight": "qkv.weight",
+                     "self_attn.in_proj_bias": "qkv.bias", "self_attn.out_proj": "out",
+                     "norm2": "ff_norm", "linear1": "ff_in", "linear2": "ff_out"}
+
+
+def _pretrained_key(name):
+    name = name.removeprefix("module.")
+    if name.startswith("encoder.layers."):
+        layer, _, suffix = name.removeprefix("encoder.layers.").partition(".")
+        for source, target in _PRETRAINED_BLOCK.items():
+            if suffix == source or suffix.startswith(source + "."):
+                return f"entity_body.{layer}.{target}{suffix[len(source):]}"
+    head, separator, suffix = name.partition(".")
+    return _PRETRAINED_HEADS.get(head, head) + separator + suffix
+
+
+def load_pretrained_weights(model, checkpoint_path, *, content_names=None):
+    """Initialize matching tensors from a trusted local checkpoint, preferring EMA weights."""
+    checkpoint = torch.load(Path(checkpoint_path).expanduser(), map_location="cpu", weights_only=False)
+    if not isinstance(checkpoint, Mapping):
+        raise ValueError("An STS2 pretrained checkpoint must be a dictionary")
+    for key in ("ema", "ema_state", "model", "state", "raw"):
+        candidate = checkpoint.get(key)
+        if isinstance(candidate, Mapping):
+            source = candidate.get("shadow", candidate) if key in ("ema", "ema_state") else candidate
+            if isinstance(source, Mapping) and any(isinstance(value, Tensor) for value in source.values()):
+                break
+    else:
+        raise ValueError("The STS2 pretrained checkpoint has no model weights")
+
+    target = model.state_dict()
+    matched, extra = {}, []
+    saved_names = checkpoint.get("content_names")
+    for name, weight in source.items():
+        if not isinstance(weight, Tensor):
+            continue
+        mapped = _pretrained_key(name)
+        expected = target.get(mapped)
+        if expected is not None and mapped == "content_proj.weight" and saved_names is not None and content_names is not None:
+            if (weight.ndim != 2 or not _valid_content_names(saved_names, weight.shape[1])
+                    or not _valid_content_names(content_names, expected.shape[1])):
+                raise ValueError("Invalid feature column names for STS2 content projection")
+            columns = {name: index for index, name in enumerate(saved_names)}
+            aligned = weight.new_zeros((weight.shape[0], expected.shape[1]))
+            for destination, column in enumerate(content_names):
+                if column in columns:
+                    aligned[:, destination] = weight[:, columns[column]]
+            weight = aligned
+        if expected is not None and weight.shape == expected.shape:
+            matched[mapped] = weight
+        else:
+            extra.append(name)
+
+    result = model.load_state_dict(matched, strict=False)
+    if "macro_attention.out.weight" not in matched and hasattr(model, "macro_attention"):
+        nn.init.zeros_(model.macro_attention.out.weight)
+        nn.init.zeros_(model.macro_attention.out.bias)
+    return {"mapped": len(matched), "total": sum(isinstance(value, Tensor) for value in source.values()),
+            "missing": result.missing_keys, "extra": extra}
+
+
 def _zero_linear(input_width: int, output_width: int, *, bias: bool = False) -> nn.Linear:
     layer = nn.Linear(input_width, output_width, bias=bias)
     nn.init.zeros_(layer.weight)
@@ -134,6 +217,14 @@ MOVE, BOARD_CELL, ROUTE_SUMMARY, COMBAT_STAT, ENCOUNTER_POOL, FUTURE_CONTENT, BO
 ALLY, HAND, DRAW, DISCARD, EXHAUST, DECK = 1, 3, 4, 5, 6, 7
 BUY, SELECT_CELL = 14, 18
 N_POOLS, FUTURE_SLOTS = 5, 3 * 5 * 8 * 2
+
+
+def _teammate_features(kind, zone, tok_feats, tok_mask):
+    hp, max_hp, block, alive = tok_feats[..., :4].unbind(-1)
+    ally_mask = tok_mask & (kind == CREATURE) & (zone == ALLY) & (tok_feats[..., 15] > 0.5)
+    features = torch.stack((hp / max_hp.clamp_min(1), alive, _squash(block), torch.ones_like(hp)), dim=-1)
+    features = features.masked_fill(~ally_mask[..., None], 0)
+    return features, _masked_mean(features, ally_mask)
 
 
 class EntityAttentionBlock(nn.Module):
@@ -217,11 +308,15 @@ class STS2EntityTransformer(nn.Module):
         self.config = config = config or STS2ModelConfig()
         width = config.d_model
         if config.reference_features:
-            self._init_reference(content_table)
+            self._init_reference()
         else:
-            if content_table is not None:
-                raise ValueError("A content table requires reference observation features")
             self._init_compact()
+        if content_table is not None:
+            if content_table.ndim != 2 or content_table.shape[0] != config.vocab_size or not content_table.shape[1]:
+                raise ValueError("The content table must have one feature row per vocabulary entry")
+            self.content_proj = _zero_linear(content_table.shape[1], width)
+        self.register_buffer("content_table", None if content_table is None else content_table.detach().float().clone(),
+                             persistent=False)
         if config.future_head:
             self.fh_pred = _score_head(4 * width, width // 2, config.fh_dims)
             self.fh_res = nn.Sequential(nn.Linear(config.fh_dims, 32), nn.GELU(), _zero_linear(32, 1, bias=True))
@@ -229,6 +324,9 @@ class STS2EntityTransformer(nn.Module):
             edges = torch.linspace(config.value_min, config.value_max, config.value_bins + 1)
             self.register_buffer("value_edges", edges, persistent=False)
             self.register_buffer("value_centers", (edges[1:] + edges[:-1]) * 0.5, persistent=False)
+        if config.obs_coop:
+            self.coop_ally_proj = _zero_linear(4, width)
+            self.coop_summary_proj = _zero_linear(4, width)
 
     def _init_compact(self):
         config = self.config
@@ -257,9 +355,15 @@ class STS2EntityTransformer(nn.Module):
 
     def _forward_compact(self, header, tok_ints, tok_feats, tok_mask, cand_ints, cand_feats, cand_mask):
         prefix = self.header_features(header.float())
+        ids = tok_ints[..., TOKEN_VOCAB_COLUMN].clamp(0, self.config.vocab_size - 1)
         tokens = (self.token_kind(tok_ints[..., 0].clamp(0, 255))
-                  + self.token_vocab(tok_ints[..., TOKEN_VOCAB_COLUMN].clamp(0, self.config.vocab_size - 1))
+                  + self.token_vocab(ids)
                   + self.token_zone(tok_ints[..., 2].clamp(0, 255)) + self.token_features(tok_feats))
+        if self.content_table is not None:
+            tokens = tokens + F.embedding(ids, self.content_proj(self.content_table))
+        if self.config.obs_coop:
+            allies, team = _teammate_features(tok_ints[..., 0], tok_ints[..., 2], tok_feats, tok_mask)
+            tokens = tokens + self.coop_ally_proj(allies)
         tokens = torch.cat((prefix[:, None].to(tokens.dtype), tokens), dim=1)
         key_mask = F.pad(tok_mask, (1, 0), value=True)
         mask = key_penalty = None
@@ -275,6 +379,8 @@ class STS2EntityTransformer(nn.Module):
             tokens = block(tokens, mask, key_penalty)
         tokens = self.norm(tokens)
         pooled = (tokens * key_mask[..., None]).sum(1) / key_mask.sum(1, keepdim=True)
+        if self.config.obs_coop:
+            pooled = pooled + self.coop_summary_proj(team)
         last_entity = (tok_mask.sum(1, keepdim=True) - 1).clamp_min(0)
         references = cand_ints[..., 1:3].long().clamp_min(0).minimum(last_entity[..., None]) + 1
         entities = tokens.gather(1, references.flatten(1)[..., None].expand(-1, -1, tokens.shape[-1]))
@@ -293,7 +399,7 @@ class STS2EntityTransformer(nn.Module):
         value = self.value_head(self.value_body(pooled)).float()
         return STS2ModelOutput(logits, self._read_value(value), value if self.config.value_bins else None, fh_pred=future)
 
-    def _init_reference(self, content_table: Tensor | None):
+    def _init_reference(self):
         config = self.config
         d = config.d_model
         self.id_emb = nn.Embedding(config.vocab_size, d, padding_idx=0)
@@ -358,12 +464,6 @@ class STS2EntityTransformer(nn.Module):
             self.fut_slot = nn.Embedding(FUTURE_SLOTS, 32)
             self.fut_in = nn.Linear(96, d)
             self.fut_out = _zero_linear(d, d)
-        if content_table is not None:
-            if content_table.ndim != 2 or content_table.shape[0] != config.vocab_size or not content_table.shape[1]:
-                raise ValueError("The content table must have one feature row per vocabulary entry")
-            self.content_proj = _zero_linear(content_table.shape[1], d)
-        self.register_buffer("content_table", None if content_table is None else content_table.detach().float().clone(),
-                             persistent=False)
 
     def _reference_tokens(self, kind: Tensor, ids: Tensor, zone: Tensor, aux: Tensor, raw: Tensor) -> Tensor:
         cfg = self.config
@@ -505,6 +605,9 @@ class STS2EntityTransformer(nn.Module):
         ids, aux = ids.clamp(0, cfg.vocab_size - 1), aux.clamp(0, cfg.vocab_size - 1)
         in_combat = header[:, 11] != 0
         x = self._reference_tokens(kind, ids, zone, aux, tok_feats)
+        if cfg.obs_coop:
+            allies, team = _teammate_features(kind, zone, tok_feats, tok_mask)
+            x = x + self.coop_ally_proj(allies)
         global_mask = tok_mask & (kind == GLOBAL)
         encounter = self.enc_next(ids) * _squash(tok_feats[..., 5:6])
         encounter = encounter + self.enc_bag(ids) * _squash(tok_feats[..., 4:5])
@@ -556,6 +659,8 @@ class STS2EntityTransformer(nn.Module):
         decision = header[:, 1].long().clamp(0, cfg.n_decisions - 1)
         mode = torch.zeros_like(decision) if mode is None else mode.long().clamp(0, cfg.n_modes - 1)
         pooled = _masked_mean(sequence, key_mask) + self.decision_emb(decision) + self.mode_emb(mode)
+        if cfg.obs_coop:
+            pooled = pooled + self.coop_summary_proj(team)
         return _EncodedObservation(x, sequence, token_core, padded_mask, pooled, ref_index, has_ref, ids, kind,
                                    pool_mask[:, 0])
 

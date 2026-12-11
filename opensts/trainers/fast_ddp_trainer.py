@@ -27,11 +27,13 @@ from ..algos.muon import PartitionedOptimizer
 from ..env.backends.sts2_csharp import STS2BinaryConfig, STS2PipelinedVecEnv, STS2Runtime
 from ..env.shm_ring import OBS_FIELDS, ROLLOUT_TOKEN, RolloutShmRing, observation_fields, pack_observation
 from ..models.ema import ExponentialMovingAverage
-from ..models.sts2_entity_transformer import STS2EntityTransformer, STS2ModelConfig
+from ..models.sts2_entity_transformer import (STS2EntityTransformer, STS2ModelConfig, load_content_table_file,
+                                             load_pretrained_weights)
 from .gpu_policy_server import GPUInferenceServer
 from .sts2_curriculum import GameCatalog, validate_boss_act_probs
-from .sts2_rollout import (ActorSettings, COLLECT, CPUInference, INFER, MODE_RUN, RECOVER, ROOM_IDS,
-                           STOP, RolloutActor, gaussian_advantage, local_worker, reset_request, status_of)
+from .sts2_rollout import (ACTOR_GAE_OPTIONS, COOP_TOTALS_WIDTH, ActorSettings, COLLECT, CPUInference, INFER, MODE_RUN,
+                           RECOVER, ROOM_IDS, STOP, RolloutActor, add_coop_episode, coop_metrics, fight_spans,
+                           local_worker, reset_request, rollout_advantages, status_of)
 
 COMPILE_MODES = ("default", "reduce-overhead", "max-autotune-no-cudagraphs")
 REMOTE_INFERENCE_MODES = ("auto", "cpu", "gpu")
@@ -44,6 +46,8 @@ _PRESET = {
     "muon_lr": (0.014, 0.0006), "muon_momentum": (0.9, 0.95), "muon_nesterov": (False, True),
     "opt_warmup": (0, 50), "target_kl": (0.02, 0.03), "gamma": (0.99, 1.0),
     "fh_loss_coef": (0.0, 0.1), "max_episode_steps": (10000, 6000), "loop_cut": (False, True),
+    "two_clock_gae": (False, True), "combat_fight_boot": (False, True), "combat_fight_boot_map": (False, True),
+    "combat_fight_center": (False, True), "split_adv_norm": (False, True),
 }
 _ACTION_DECISIONS = {"CARD_REWARD": 3, "SHOP": 8, "EVENT": 6, "REST_SITE": 7}
 _PRACTICE_GROUPS = tuple(f"{slot}_{room}" for slot in ("act1", "act2", "act3", "mix")
@@ -51,7 +55,8 @@ _PRACTICE_GROUPS = tuple(f"{slot}_{room}" for slot in ("act1", "act2", "act3", "
 # Reserved compact header word. The local collector fills a copy so policy
 # inference, bootstrap, replay and the learner all see the same episode mode.
 _MODE_WORD = 14
-_ACTOR_REPORT_BYTES = 1024
+_ACTOR_REPORT_BYTES = 4096
+_EMPTY_COOP_TOTALS = (0.0,) * COOP_TOTALS_WIDTH
 
 
 def _catalog_file(value):
@@ -144,6 +149,14 @@ class FastSTS2Config:
     second_boss_share: float = 0.0
     boss_act_probs: tuple[float, float, float] = (0.3, 0.45, 0.25)
     adaptive_curriculum: bool = False
+    macro_lam: float = 0.95
+    two_clock_gae: bool = _UNSET
+    combat_fight_boot: bool = _UNSET
+    combat_fight_boot_map: bool = _UNSET
+    combat_fight_center: bool = _UNSET
+    split_adv_norm: bool = _UNSET
+    init_from: str | None = None
+    content_table_path: str | None = None
 
     def __post_init__(self):
         if type(self.reproduction) is not bool:
@@ -186,6 +199,8 @@ class FastSTS2Config:
                      self.boss_real_share)
         if any(not 0 <= v <= 1 for v in fractions):
             raise ValueError("STS2 curriculum fractions, restart fraction, gamma, and GAE lambda must be in [0, 1]")
+        if type(self.macro_lam) not in (int, float) or not 0 <= self.macro_lam <= 1:
+            raise ValueError("STS2 macro_lam must be finite and in [0, 1]")
         if not 0 <= self.muon_momentum < 1 or type(self.opt_warmup) is not int or self.opt_warmup < 0:
             raise ValueError("Invalid STS2 Muon momentum or optimizer warmup")
         if not isfinite(self.fh_loss_coef) or self.fh_loss_coef < 0 or (
@@ -215,7 +230,8 @@ class FastSTS2Config:
             raise ValueError("STS2 scenario and action seeds must be nonnegative 63-bit integers")
         if any(type(getattr(self, key)) is not bool for key in
                ("compile", "bf16", "async_collect", "overlap_collect", "shaped_rewards", "muon_nesterov", "loop_cut",
-                "minibatch_kl_guard", "adaptive_curriculum")):
+                "minibatch_kl_guard", "adaptive_curriculum", "two_clock_gae", "combat_fight_boot",
+                "combat_fight_boot_map", "combat_fight_center", "split_adv_norm")):
             raise ValueError("STS2 on/off settings must be boolean")
 
     @property
@@ -248,6 +264,10 @@ class FastSTS2Config:
         return self.curriculum_enabled or self.failure_restart_frac > 0 or self.loop_cut or self.model.reference_features
 
     @property
+    def center_fight_ends(self):
+        return self.combat_fight_center and self.combat_fight_boot and self.combat_fight_boot_map
+
+    @property
     def remote_actors_per_rank(self):
         world = len(self.device_list)
         return (self.remote_actors + world - 1) // world
@@ -265,7 +285,8 @@ class FastSTS2Config:
             "shaped_rewards", "catalog_path", "run_fraction", "boss_fraction", "boss_real_share",
             "act1_fraction", "act2_fraction", "act3_fraction", "mix_fraction", "act1_elite_share",
             "act2_elite_share", "act3_elite_share", "mix_elite_share", "act_start_pool", "loop_cut",
-            "stall_turns", "max_steps_combat", "second_boss_share", "boss_act_probs", "adaptive_curriculum")}
+            "stall_turns", "max_steps_combat", "second_boss_share", "boss_act_probs", "adaptive_curriculum",
+            *ACTOR_GAE_OPTIONS)}
         # Without practice lanes, keep the compact path's failure-retry lanes available.
         return ActorSettings(
             self.envs_per_actor, self.seed + 1009 * identity, (base_action + identity) % 2**63,
@@ -444,6 +465,78 @@ def _global_sum(value):
     return value
 
 
+def _fight_center_rows(rows, discount):
+    """Index complete combat spans and precompute their per-row decay."""
+    order = np.argsort(rows["lane_id"], kind="stable")
+    start, last, _ = fight_spans(rows, order, at_map=True)
+    act = rows["header"][order[last], 6]
+    valid = (act >= 0) & (act < 3)
+    start, last, act = start[valid], last[valid], act[valid]
+    lengths = last - start + 1
+    offsets = lengths.cumsum() - lengths
+    step = np.arange(lengths.sum()) - np.repeat(offsets, lengths)
+    distance = np.repeat(lengths - 1, lengths) - step
+    powers = np.power(discount, np.arange(lengths.max(initial=0), dtype=np.float64)).astype(np.float32)
+    return order[last], act, order[np.repeat(start, lengths) + step], np.repeat(act, lengths), powers[distance]
+
+
+def fight_end_center(advantage, returns, rollouts, discount, *, staging=None):
+    ends, acts, indices, row_acts, weights = [], [], [], [], []
+    offset = 0
+    for rows in rollouts:
+        spans = rows.get("_fight_center")
+        if spans is None:
+            spans = _fight_center_rows(rows, discount)
+        last, act, positions, row_act, decay = spans
+        ends.append(last + offset)
+        acts.append(act)
+        indices.append(positions + offset)
+        row_acts.append(row_act)
+        weights.append(decay)
+        offset += len(rows["advantage"])
+
+    def on_device(name, parts):
+        if staging is not None:
+            buffer = staging.stage(name, [torch.from_numpy(part) for part in parts])
+            return buffer.to(advantage.device, non_blocking=True)
+        return torch.from_numpy(np.concatenate(parts)).to(advantage.device)
+
+    last, act = on_device("fight_last", ends), on_device("fight_act", acts)
+    end_advantage = advantage[last]
+    by_act = act == torch.arange(3, device=advantage.device)[:, None]
+    sums = torch.where(by_act, end_advantage, 0).sum(dim=1)
+    sums, counts = _global_sum(torch.stack((sums, by_act.sum(dim=1)))).unbind()
+    mean = torch.where(counts >= 32, sums / counts.clamp_min(1), 0)
+    positions = on_device("fight_row", indices)
+    adjustment = -mean[on_device("fight_row_act", row_acts)] * on_device("fight_decay", weights)
+    advantage.index_add_(0, positions, adjustment)
+    returns.index_add_(0, positions, adjustment)
+
+
+def _normalize_advantages(advantage, combat=None):
+    if combat is None:
+        moments = _global_sum(torch.stack((advantage.sum(), advantage.square().sum(),
+                                           advantage.new_tensor(len(advantage)))))
+        sums, squares, counts = moments.unbind()
+    else:
+        # Accumulate the two groups directly so a large group's moments cannot
+        # erase the variance of a smaller group through subtraction.
+        groups = torch.stack((~combat, combat))
+        values = torch.where(groups, advantage.double(), 0)
+        sums, squares, counts = _global_sum(torch.stack((values.sum(1), values.square().sum(1),
+                                                        groups.sum(1)))).unbind()
+    divisor = counts.clamp_min(1)
+    mean = sums / divisor
+    std = (squares / divisor - mean.square()).clamp_min(0).sqrt().clamp_min(1e-8)
+    if combat is None:
+        advantage.sub_(mean).div_(std)
+    else:
+        row_mean = torch.where(combat, mean[1], mean[0])
+        row_std = torch.where(combat, std[1], std[0])
+        advantage.copy_((advantage - row_mean) / row_std)
+    return counts.sum()
+
+
 def _minibatch_counts(total, width, world):
     base, extra = divmod(total, world)
     # The learner apportions one more transition to each of the first extra ranks.
@@ -477,11 +570,11 @@ def ppo_update(model, learner, optimizer, ema, rollouts, config, device, world, 
     data = {name: _tensor_batch(rollouts, name, device, staging, pad_row=True) for name in fields}
     advantage = data["advantage"][:-1]
     count = len(advantage)
-    moments = _global_sum(torch.stack((advantage.sum(), advantage.square().sum(), advantage.new_tensor(count))))
-    mean = moments[0] / moments[2]
-    advantage.sub_(mean).div_((moments[1] / moments[2] - mean.square()).clamp_min(0).sqrt().clamp_min(1e-8))
+    if config.center_fight_ends:
+        fight_end_center(advantage, data["returns"][:-1], rollouts, config.gamma * config.gae_lambda, staging=staging)
+    global_count = _normalize_advantages(advantage, data["combat"][:-1] if config.split_adv_norm else None)
     if total is None:
-        total = count if world == 1 else int(moments[2].item())
+        total = count if world == 1 else int(global_count.item())
     width = config.minibatch // world
     micro = width // config.grad_accum
     distributed = isinstance(learner, DistributedDataParallel)
@@ -715,10 +808,12 @@ def _reporting_worker(runtime, binary, model_config, settings, ring_spec, slot, 
             actor.rows, actor.policy = bank_rows[bank], policies[bank]
             actor.tally.clear()
             pool_size = actor.collect(count, version)
-            gaussian_advantage(actor.rows, count, settings.envs, settings.gamma, settings.gae_lambda)
+            rollout_advantages(actor.rows, count, settings.envs, settings)
             report = dict(actor.tally)
             if actor.curriculum is not None:
                 report["progress"] = actor.curriculum.progress
+            if actor.coop_totals is not None:
+                report["coop_totals"] = actor.coop_totals
             connection.send_bytes(ROLLOUT_TOKEN.pack(slot, count, (version << 32) | pool_size)
                                   + json.dumps(report, separators=(",", ":")).encode())
 
@@ -738,7 +833,8 @@ class LocalActors:
         self.inference_model = deepcopy(raw).eval() if config.overlap_collect else raw
         self.shared_policy = None
         if device.type == "cpu":
-            policy = self.inference_model if config.overlap_collect else type(raw)(config.model)
+            policy = (self.inference_model if config.overlap_collect else
+                      type(raw)(config.model, content_table=raw.content_table))
             self.shared_policy = policy.share_memory()
         self.stream = None
         self.executor = None
@@ -824,7 +920,7 @@ class LocalActors:
                 remote_rows, missing = remote.results(assignments)
                 if remote.remote_inference == "cpu":
                     for rows, size, lanes, _ in remote_rows:
-                        gaussian_advantage(rows, size, lanes, self.config.gamma, self.config.gae_lambda)
+                        rollout_advantages(rows, size, lanes, self.config)
                 if missing:
                     # Preserve the completed rows before refilling the local slots.
                     rollouts = [({key: value.copy() for key, value in rows.items()}, size, lanes, pool)
@@ -832,6 +928,10 @@ class LocalActors:
                     rollouts.extend(self.collect(missing, version, bank))
                 rollouts += remote_rows
                 remote_size -= missing
+            if self.config.center_fight_ends:
+                discount = self.config.gamma * self.config.gae_lambda
+                for rows, *_ in rollouts:
+                    rows["_fight_center"] = _fight_center_rows(rows, discount)
         return rollouts, remote_size
 
     def collect(self, count, version, bank=0):
@@ -840,8 +940,7 @@ class LocalActors:
         sizes = [count // len(self.connections) + (slot < count % len(self.connections))
                  for slot in range(len(self.connections))]
         offset = bank * len(self.connections)
-        pending, pools, reports = {}, {}, {}
-        max_reply = _ACTOR_REPORT_BYTES if self.config.actor_reports else ROLLOUT_TOKEN.size
+        pending, pools, reports, coop_reports = {}, {}, {}, {}
         for slot, (connection, size) in enumerate(zip(self.connections, sizes, strict=True)):
             if size:
                 connection.send_bytes(ROLLOUT_TOKEN.pack(COLLECT, size, (bank << 32) | version))
@@ -866,7 +965,7 @@ class LocalActors:
                     if connection not in pending or connection in ready:
                         continue
                     try:
-                        ready[connection] = connection.recv_bytes(max_reply)
+                        ready[connection] = connection.recv_bytes(_ACTOR_REPORT_BYTES)
                     except (OSError, EOFError) as exc:
                         raise RuntimeError(f"STS2 actor {pending[connection]} exited during collection") from exc
                 remaining = batch_deadline - monotonic()
@@ -892,11 +991,14 @@ class LocalActors:
                     # The lane hit a host deadline and is starting another attempt.
                     continue
                 elif (operation == slot and size == sizes[slot] and metadata >> 32 == version
-                      and exact_token != self.config.actor_reports):
+                      and not (exact_token and self.config.actor_reports)):
                     pools[slot] = metadata & 0xFFFF_FFFF
-                    if self.config.actor_reports:
-                        reports[slot] = json.loads(token[ROLLOUT_TOKEN.size:])
-                        reports[slot]["actor_slot"] = slot
+                    if not exact_token:
+                        report = json.loads(token[ROLLOUT_TOKEN.size:])
+                        if "coop_totals" in report:
+                            coop_reports[slot] = report.pop("coop_totals")
+                        if self.config.actor_reports:
+                            reports[slot] = report | {"actor_slot": slot}
                     del pending[connection]
                 else:
                     raise RuntimeError("STS2 actor returned a mismatched rollout token")
@@ -912,6 +1014,8 @@ class LocalActors:
                 rows = self.ring.slot(offset + slot, size)
                 if slot in reports:
                     rows["_actor_report"] = reports[slot]
+                if slot in coop_reports:
+                    rows["_coop_totals"] = coop_reports[slot]
                 batches.append((rows, size, self.lanes, pools.get(slot, 0)))
         return batches
 
@@ -1183,6 +1287,7 @@ def evaluate(model, ema, runtime, config, device, bf16, version, steps):
     binary = replace(config.binary, mode="run", snapshots=True, allow_checkpoints=False, fast_reset_reuse=1)
     analytics = _EvalAnalytics(_eval_vocab(config, runtime))
     results = []
+    coop_totals = None
 
     def reset(seed):
         op, params = reset_request(seed)
@@ -1220,8 +1325,12 @@ def evaluate(model, ema, runtime, config, device, bf16, version, steps):
             for lane in active.keys() - requests.keys():
                 frame = frames[lane]
                 index, seed = active[lane]
-                results.append((index, {"seed": seed, "act": frame.act, "floor": frame.floor,
-                                        "win": frame.victory, "stuck": frame.stuck or not frame.done}))
+                result = {"seed": seed, "act": frame.act, "floor": frame.floor,
+                          "win": frame.victory, "stuck": frame.stuck or not frame.done}
+                if (coop := frame.extra.get("coop")) is not None:
+                    result["coop"] = coop
+                    coop_totals = add_coop_episode(coop_totals, coop, frame.victory and not frame.stuck)
+                results.append((index, result))
                 analytics.finish(lane)
                 next_seed = next(queue, None)
                 if next_seed is None:
@@ -1246,7 +1355,7 @@ def evaluate(model, ema, runtime, config, device, bf16, version, steps):
             "reach_act1_boss": np.count_nonzero(floors >= 16) / denom,
             "reach_act2_boss": np.count_nonzero(floors >= 33) / denom,
             "reach_act2": act2 / denom, "reach_act3": act3 / denom, "seed_results": episodes,
-            **analytics.results()}
+            **analytics.results(), **coop_metrics(coop_totals)}
 
 
 def collect_statistics(rollouts, device, remote_count, version=0):
@@ -1259,7 +1368,13 @@ def collect_statistics(rollouts, device, remote_count, version=0):
     unclassified_count = 0
     local_actors = {}
     episode_acts, episode_floors = [], []
+    coop_totals = None
     for rows, size, _, pool in rollouts:
+        if (part := rows.get("_coop_totals")) is not None:
+            if coop_totals is None:
+                coop_totals = np.asarray(part, dtype=np.float64).copy()
+            else:
+                coop_totals += part
         end = rows["run_end"]
         row_versions = rows["version"]
         episode_acts.append(rows["act"][end])
@@ -1322,15 +1437,19 @@ def collect_statistics(rollouts, device, remote_count, version=0):
     out_of_range = ((floors < 0) | (floors > _STANDARD_MAX_FLOOR)).any()
     extra = [*practice_groups.ravel(), *boss_practice.ravel(), *actual_bosses.ravel(), *deaths, *actions,
              unclassified_count]
+    # Ranks with no co-op episodes still contribute zero counts to the same collective.
+    distributed = dist.is_initialized()
     totals = _global_sum(torch.tensor([*totals, remote_count, (acts == 0).any(), zero_act2, zero_act3,
-                                       one_act2, one_act3, out_of_range, *extra, *histogram],
+                                       one_act2, one_act3, out_of_range, *extra, *histogram,
+                                       *(_EMPTY_COOP_TOTALS if coop_totals is None else coop_totals)],
                                       device=device, dtype=torch.float64)).tolist()
     (wins, pool, restarts, practice, practice_wins, total, version_sum, stale, run_return, hp_delta, stuck,
      macro, progress_sum, progress_n, restart_ends, restart_wins, remote, saw_zero,
      zero_act2, zero_act3, one_act2, one_act3, out_of_range, *tail) = totals
     groups = np.asarray(tail[:len(extra)], dtype=np.int64)
-    hist_start = len(extra)
-    histogram = tail[hist_start:]
+    hist_end = len(extra) + len(histogram)
+    histogram = tail[len(extra):hist_end]
+    coop_totals = tail[hist_end:]
     off = practice_groups.size
     practice_groups = groups[:off].reshape(practice_groups.shape).tolist()
     boss_practice = groups[off:off + boss_practice.size].reshape(boss_practice.shape)
@@ -1340,7 +1459,7 @@ def collect_statistics(rollouts, device, remote_count, version=0):
     deaths = groups[off:off + deaths.size].tolist()
     off += len(deaths)
     actions = groups[off:-1].tolist()
-    if dist.is_initialized():
+    if distributed:
         if out_of_range:
             gathered_floors = [None] * dist.get_world_size()
             dist.all_gather_object(gathered_floors, floors)
@@ -1368,18 +1487,19 @@ def collect_statistics(rollouts, device, remote_count, version=0):
             "remote_used": int(remote), "local_steps": int(total - remote),
             "lag": version - version_sum / total if total else 0.0, "stale_steps": int(stale),
             **dict(zip(_PRACTICE_GROUPS, practice_groups, strict=True)),
-            **({"progress": progress_sum / progress_n} if progress_n else {})}
+            **({"progress": progress_sum / progress_n} if progress_n else {}), **coop_metrics(coop_totals)}
 
 
 def _starting_run(config, directory, runtime):
     directory.mkdir(parents=True, exist_ok=True)
     checkpoints = directory / "checkpoints"
     occupied = (directory / "latest.pt", directory / "eval.jsonl", directory / "metrics.jsonl", directory / "status.json")
-    if config.resume is None and (any(path.exists() or path.is_symlink() for path in occupied)
-                                  or checkpoints.exists() and any(checkpoints.iterdir())):
+    resume = _checkpoint_to_resume(config, directory)
+    if resume is None and (any(path.exists() or path.is_symlink() for path in occupied)
+                           or checkpoints.exists() and any(checkpoints.iterdir())):
         raise ValueError("Choose a fresh run directory to preserve the existing STS2 run")
     config_path = directory / "config.json"
-    if config.resume is not None and (config_path.exists() or config_path.is_symlink()):
+    if resume is not None and (config_path.exists() or config_path.is_symlink()):
         return
     recorded = asdict(config)
     recorded.pop("remote_token_file")
@@ -1410,6 +1530,13 @@ def _resume_path(resume, directory):
     if path.parent == Path(".") and not path.is_file():
         path = directory / "checkpoints" / path
     return path
+
+
+def _checkpoint_to_resume(config, directory):
+    if config.resume is None:
+        return None
+    path = _resume_path(config.resume, directory)
+    return None if config.init_from is not None and not path.exists() else path
 
 
 def _legacy_rng_device(path, rank):
@@ -1497,7 +1624,14 @@ def _optimizer_for(model, config):
 def _train_rank(rank, world, config, runtime, device, bf16):
     torch.manual_seed(config.seed)
     model_type = _TrainingPolicy if config.model.reference_features else STS2EntityTransformer
-    raw = model_type(config.model).to(device)
+    content_table, content_names = (load_content_table_file(config.content_table_path)
+                                    if config.content_table_path is not None else (None, None))
+    model_options = {"content_table": content_table} if content_table is not None else {}
+    raw = model_type(config.model, **model_options).to(device)
+    directory = Path(config.run_dir)
+    resume = _checkpoint_to_resume(config, directory)
+    warm_start = (load_pretrained_weights(raw, config.init_from, content_names=content_names)
+                  if resume is None and config.init_from is not None else None)
     compiled = raw
     if config.compile:
         from torch._inductor import config as inductor_config, list_mode_options
@@ -1522,13 +1656,11 @@ def _train_rank(rank, world, config, runtime, device, bf16):
     optimizer = _optimizer_for(raw, config)
     ema = ExponentialMovingAverage(raw, config.ema_decay)
     staging = RolloutStagingCache(config.batch_steps // world, device) if device.type == "cuda" else None
-    directory = Path(config.run_dir)
     total = version = optimizer_steps = 0
     resumed_rng = None
     prior_elapsed = 0.0
-    if config.resume is not None:
-        path = _resume_path(config.resume, directory)
-        checkpoint = torch.load(path, map_location="cpu", weights_only=False)
+    if resume is not None:
+        checkpoint = torch.load(resume, map_location="cpu", weights_only=False)
         version = int(checkpoint["version"])
         total = int(checkpoint["total_steps"])
         optimizer_steps = int(checkpoint["optimizer_steps"])
@@ -1541,7 +1673,7 @@ def _train_rank(rank, world, config, runtime, device, bf16):
         optimizer.load_state_dict(checkpoint["optimizer"])
         resumed_rng = next((state for state in checkpoint.get("rng", ()) if state and state["rank"] == rank), None)
         if resumed_rng and device.type == "cuda" and resumed_rng.get("cuda_rng") is not None:
-            saved_device = resumed_rng.get("device") or _legacy_rng_device(path, rank)
+            saved_device = resumed_rng.get("device") or _legacy_rng_device(resume, rank)
             if saved_device != str(device):
                 resumed_rng = resumed_rng | {"cuda_rng": None}
         prior_elapsed = float(checkpoint.get("elapsed_seconds", 0.0))
@@ -1551,6 +1683,8 @@ def _train_rank(rank, world, config, runtime, device, bf16):
     last_eval = started = previous_report = monotonic()
     status = {"state": "running", "version": version, "total_steps": total, "target_steps": config.total_steps,
               "optimizer_steps": optimizer_steps}
+    if warm_start is not None:
+        status["warm_start"] = warm_start
     if rank == 0:
         write_json(directory / "status.json", status)
     try:
@@ -1562,7 +1696,8 @@ def _train_rank(rank, world, config, runtime, device, bf16):
             if config.remote_port:
                 from .sts2_remote import RemoteCollectorServer
 
-                remote = stack.enter_context(RemoteCollectorServer(config, rank=rank, remote_infer=actors.remote_infer))
+                remote = stack.enter_context(RemoteCollectorServer(config, rank=rank, remote_infer=actors.remote_infer,
+                                                                    content_table=content_table))
             checkpoint_future = None
             if rank == 0:
                 checkpoint_executor = stack.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix="sts2-checkpoint"))
@@ -1632,6 +1767,7 @@ def _train_rank(rank, world, config, runtime, device, bf16):
                         "version": version, "total_steps": total, "optimizer_steps": optimizer_steps,
                         "model_config": asdict(config.model), "raw": raw.state_dict(), "ema": ema.state_dict(),
                         "optimizer": optimizer.state_dict(), "rng": states,
+                        **({"content_names": content_names} if content_names is not None else {}),
                     })
                     finish_checkpoint()
                     report = monotonic()
@@ -1639,6 +1775,8 @@ def _train_rank(rank, world, config, runtime, device, bf16):
                            "t_collect": collect_wait, "t_prep": prepared - collected, "t_ppo": finished - prepared,
                            "t_checkpoint": report - checkpoint_started, "elapsed_seconds": prior_elapsed + report - started,
                            "time": time(), "optimizer_steps": optimizer_steps, **statistics, **losses}
+                    if version == 1 and warm_start is not None:
+                        row["warm_start"] = warm_start
                     previous_report = report
                     snapshot["elapsed_seconds"] = row["elapsed_seconds"]
                     checkpoint_future = checkpoint_executor.submit(

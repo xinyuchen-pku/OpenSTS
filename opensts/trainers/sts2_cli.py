@@ -19,7 +19,7 @@ _RUNTIME_KEYS = ("runtime_manifest", "dotnet", "dll", "game_dir")
 _MODEL_DIMENSIONS = ("max_tokens", "max_actions")
 _VALUE_DISTRIBUTION = ("value_bins", "value_min", "value_max", "value_sigma")
 _MODEL_SWITCHES = ("dual_value_heads", "macro_attend", "future_head", "fh_detach", "future_content",
-                   "obs_v16", "obs_v17", "obs_v18", "obs_v19")
+                   "obs_v16", "obs_v17", "obs_v18", "obs_v19", "obs_coop")
 
 
 def _runtime_options(parser):
@@ -39,6 +39,9 @@ def add_sts2_commands(commands):
     train = commands.add_parser("train-sts2", help="train an STS2 policy using compact binary observations")
     train.add_argument("--config", type=Path)
     train.add_argument("--resume", help="resume from a checkpoint path or 'latest' in the run directory")
+    train.add_argument("--init-from", help="initialize from pretrained weights without restoring optimizer state")
+    train.add_argument("--content-table", dest="content_table_path", help="PyTorch file with vocabulary features")
+    train.add_argument("--players", type=int, help="number of players per host (default: 1)")
     _runtime_options(train)
     for name in ("run_dir", "devices", "eval_seeds", "remote_bind", "remote_token_file"):
         train.add_argument(f"--{name.replace('_', '-')}")
@@ -49,7 +52,7 @@ def add_sts2_commands(commands):
                  "remote_actors", "grad_accum", "fast_reset_reuse", "opt_warmup", "max_steps_combat",
                  "stall_turns", "act_start_pool"):
         train.add_argument(f"--{name.replace('_', '-')}", type=int)
-    for name in ("gamma", "gae_lambda", "clip_ratio", "value_coef", "entropy_coef", "target_kl", "max_grad_norm",
+    for name in ("gamma", "gae_lambda", "macro_lam", "clip_ratio", "value_coef", "entropy_coef", "target_kl", "max_grad_norm",
                  "adam_lr", "muon_lr", "ema_decay", "eval_every_s", "failure_restart_frac", "boss_loss_power",
                  "worker_timeout", "coalesce_ms", "run_fraction", "ent_coef_macro", "muon_momentum", "fh_loss_coef",
                  "boss_fraction", "act1_fraction", "act2_fraction", "act3_fraction", "mix_fraction",
@@ -71,6 +74,7 @@ def add_sts2_commands(commands):
                        help="where remote collectors run policy inference (default: auto)")
     for name in ("compile", "bf16", "compact_obs", "async_collect", "overlap_collect", "reproduction",
                  "shaped_rewards", "muon_nesterov", "loop_cut", "minibatch_kl_guard", "adaptive_curriculum",
+                 "two_clock_gae", "combat_fight_boot", "combat_fight_boot_map", "combat_fight_center", "split_adv_norm",
                  *_MODEL_SWITCHES):
         train.add_argument(f"--{name.replace('_', '-')}", action=argparse.BooleanOptionalAction, default=None)
     collect = commands.add_parser("collect-sts2", help="collect compact STS2 rollouts for a remote learner")
@@ -101,8 +105,9 @@ def _train_args(args):
         for key in ("runtime_manifest", "dll", "game_dir", "dotnet"):
             if runtime[key] and getattr(args, key) is None and (key != "dotnet" or "/" in runtime[key]):
                 runtime[key] = args.config.resolve().parent / Path(runtime[key]).expanduser()
-        if options.get("catalog_path") is not None and args.catalog_path is None:
-            options["catalog_path"] = args.config.resolve().parent / Path(options["catalog_path"]).expanduser()
+        for key in ("catalog_path", "init_from", "content_table_path"):
+            if options.get(key) is not None and getattr(args, key) is None:
+                options[key] = str(args.config.resolve().parent / Path(options[key]).expanduser())
     try:
         binary = STS2BinaryConfig(**options.pop("binary", {}))
         model_options = options.pop("model", {})
@@ -114,6 +119,8 @@ def _train_args(args):
             binary = replace(binary, compact_observation=args.compact_obs)
         if args.fast_reset_reuse is not None:
             binary = replace(binary, fast_reset_reuse=args.fast_reset_reuse)
+        if args.players is not None:
+            binary = replace(binary, players=args.players)
         for item in fields(FastSTS2Config):
             value = getattr(args, item.name, None)
             if value is not None:
