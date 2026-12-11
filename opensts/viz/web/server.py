@@ -46,8 +46,17 @@ MONSTERS = tuple(f"act{act}_monster" for act in (1, 2, 3))
 BOSS_RATES = tuple(f"{prefix}boss_act{act}_win_rate" for prefix in ("actual_", "") for act in (1, 2, 3))
 DEATH_ROOMS = ("Monster", "Elite", "Boss")
 ACTION_SCREENS = ("CARD_REWARD", "SHOP", "EVENT", "REST_SITE", "MAP", "REWARDS")
+COOP_FIELDS = (
+    "coop_episodes", "coop_both_alive_win_rate", "coop_single_survivor_win_rate",
+    "coop_p0_alive_rate", "coop_p1_alive_rate", "coop_p0_hp_frac", "coop_p1_hp_frac", "coop_team_hp_frac",
+    "coop_p0_deck", "coop_p1_deck", "coop_p0_gold", "coop_p1_gold",
+    "coop_p0_deaths_mean", "coop_p1_deaths_mean", "coop_revives_mean", "coop_p0_turns_mean", "coop_p1_turns_mean",
+    "coop_combats_both_alive_rate", "coop_combats_single_survivor_rate",
+)
+COOP_SEED_LIMIT = 24
 EVAL_FIELDS = ("win_rate", "floor_mean", "floor_median", "floor_p90", "floor_max", "runs", "stuck",
-               "reach_act1_boss", "reach_act2", "reach_act2_boss", "reach_act3", "rooms_mean", "rooms_p90", *ENCOUNTERS)
+               "reach_act1_boss", "reach_act2", "reach_act2_boss", "reach_act3", "rooms_mean", "rooms_p90",
+               *ENCOUNTERS, *COOP_FIELDS)
 TRAIN_FIELDS = ("sps", "sps_per_gpu", *PHASES, "t_checkpoint", "elapsed_seconds", "optimizer_steps",
                 "dt_version", "overlap_hidden_s", "overlap_efficiency", "overlap_exposed_s",
                 "lag", "admitted", "stale_steps", "stale_frac", "macro_frac", "progress", "mix_monster", "mix_elite",
@@ -61,7 +70,7 @@ TRAIN_FIELDS = ("sps", "sps_per_gpu", *PHASES, "t_checkpoint", "elapsed_seconds"
                 "run_rooms_mean", "run_rooms_coverage", "run_seconds_median", "run_seconds_p90",
                 "elite_pots", "run_pot_wasted", "run_pot_cost", "boss_win_rate", *BOSS_RATES, *MONSTERS, *ELITES,
                 *(f"deaths_{room.lower()}" for room in DEATH_ROOMS),
-                *(f"actions_{screen.lower()}" for screen in ACTION_SCREENS))
+                *(f"actions_{screen.lower()}" for screen in ACTION_SCREENS), *COOP_FIELDS)
 TRAIN_KEYS = frozenset(TRAIN_FIELDS)
 SHARED_FIELDS = TRAIN_KEYS.intersection(EVAL_FIELDS)
 AXIS_FIELDS = ("version", "time")
@@ -230,6 +239,40 @@ def paired_episodes(row):
     return pairs
 
 
+def seed_coop_summary(episodes):
+    def flag(value):
+        return bool(value) if value in (0, 1) else None
+
+    seeds = []
+    total = wins = both_alive = carry = 0
+    for episode in episodes:
+        seed = episode.get("seed")
+        key = seed_key(seed)
+        if key is None:
+            continue
+        data = episode | object_value(episode.get("coop"))
+        win = flag(episode.get("win"))
+        if win and flag(episode.get("stuck")):
+            win = False
+        p0, p1 = (flag(data.get(key)) for key in ("p0_alive", "p1_alive"))
+        total += 1
+        if win:
+            wins += 1
+            if p0 is not None and p1 is not None:
+                both_alive += p0 and p1
+                carry += p0 != p1
+        if len(seeds) < COOP_SEED_LIMIT:
+            if isinstance(seed, str):
+                seed = seed[:120]
+            elif isinstance(seed, dict):
+                seed = key[:120]
+            seeds.append({"seed": seed, "win": win, "floor": first_number(episode, "floor"),
+                          "p0_alive": p0, "p1_alive": p1,
+                          **{key: first_number(data, key) for key in ("revives", "p0_deaths", "p1_deaths")}})
+    return {"total": total, "wins": wins, "both_alive_wins": both_alive, "single_survivor_wins": carry,
+            "seeds": seeds} if total else None
+
+
 def encounter_rates(row):
     breakdown = object_value(row.get("encounters", row.get("encounter_breakdown")))
     rates = {}
@@ -349,6 +392,8 @@ def derive_eval_metrics(row, values, pairs):
     if isinstance(seed_results, list):
         values.update(runs=len(episodes), stuck=sum(ep.get("stuck") == 1 for ep in episodes))
     if episodes:
+        if (coop := seed_coop_summary(episodes)) is not None:
+            values["seed_coop"] = coop
         progress = [(first_number(ep, "act"), first_number(ep, "floor")) for ep in episodes]
         floors = sorted(floor for _, floor in progress if floor is not None)
         wins = [ep.get("win") for ep in episodes]
@@ -727,6 +772,8 @@ def normalize_event(row, source):
             continue
         if value is not None:
             values[key] = value
+    if values.get("coop_episodes", 0) > 0 or row.get("coop_both_alive_win_rate") is not None:
+        values["is_coop"] = True
     if (event_time := timestamp(row)) is not None:
         values["time"] = event_time
     step = values.pop("step", None)
@@ -1166,6 +1213,7 @@ class ArmRun:
         self.num_gpus = None
         self.model_shape = {}
         self.configured_target = None
+        self.is_coop = False
 
     def insights(self, window):
         records = self.insight_log.read(self.path / "eval.jsonl", insight_record)
@@ -1202,13 +1250,13 @@ class ArmRun:
                         evaluations.setdefault(key, {}).update({
                             k: v for k, v in values.items()
                             if k in EVAL_FIELDS or k in (*AXIS_FIELDS, "elapsed_seconds", "pairs", "mode", "weights",
-                                                       "seed_set", "episodes", "win_count", "bosses")
+                                                       "seed_set", "episodes", "win_count", "bosses", "is_coop", "seed_coop")
                         })
                     train_signals = fields & (TRAIN_KEYS - SHARED_FIELDS if eval_signals else TRAIN_KEYS)
                     if kind in {"metrics", "train", "training"} or kind is None and train_signals:
                         train_values = {k: v for k, v in values.items()
                                         if k in (*TRAIN_FIELDS, *EVAL_FIELDS, *AXIS_FIELDS, *HARDWARE_FIELDS,
-                                                 "target_steps", "has_prefetch_timing")}
+                                                 "target_steps", "has_prefetch_timing", "is_coop")}
                         training.setdefault(step, {}).update(train_values)
             versioned_steps = {step for step, version in evaluations if version is not None}
             self.training = training
@@ -1223,6 +1271,14 @@ class ArmRun:
             self.latest_train_fields = {}
             self.latest_training_step = max(training, default=None)
             self.latest_eval_step = self.evaluations[-1][0][0] if self.evaluations else None
+            latest_train = training.get(self.latest_training_step, {})
+            latest_eval = self.evaluations[-1][1] if self.evaluations else {}
+            self.is_coop = bool(
+                (number(config_value(config, "players")[1]) or 0) > 1
+                or (first_number(object_value(config.get("binary")), "players") or 0) > 1
+                or latest_train.get("is_coop") or latest_eval.get("is_coop")
+                or any(tag in self.name.casefold() for tag in ("coop", "2p"))
+            )
             eval_steps = {step for (step, _), _ in self.evaluations if step is not None}
             self.latest_step = max(training.keys() | eval_steps, default=None)
             history = {key: {} for key in SERIES_FIELDS}
@@ -1326,19 +1382,24 @@ class ArmRun:
         # timestamp can establish that training stalled while status still updates.
         training_mtime = training_time if training_time is not None and 1e9 <= training_time <= now else mtime
         stale = self.latest_training_step is not None and now - training_mtime > IDLE_AFTER_SECONDS
+        eval_fields = {key: evaluation.get(key, fields.get(key) if key in SHARED_FIELDS else train.get(key)
+                                           if key in ENCOUNTERS else None) for key in EVAL_FIELDS if key not in COOP_FIELDS}
+        eval_fields.update({key: evaluation.get(key) for key in COOP_FIELDS})
         return {
-            "name": self.name, "step": step, "target_steps": target,
+            "name": self.name, "is_coop": self.is_coop, "step": step, "target_steps": target,
             "progress_pct": min(100, 100 * step / target) if step is not None and target else None,
             **fields, **coordinates, "sps": sps, "median_sps": mid,
             "num_gpus": self.num_gpus, "devices": self.devices, "model_shape": self.model_shape,
             "eta_seconds": eta(step, target, sps), "eta_0_5b_seconds": eta(step, MILESTONES[0], sps),
             "eta_1_0b_seconds": eta(step, MILESTONES[1], sps),
             "eta_4_0b_seconds": eta(step, MILESTONES[2], sps),
-            **{key: evaluation.get(key, fields.get(key) if key in SHARED_FIELDS else train.get(key)
-                                   if key in ENCOUNTERS else None) for key in EVAL_FIELDS},
+            **eval_fields,
             **{f"train_{key}": fields[key] for key in SHARED_FIELDS},
+            "train_step": self.latest_training_step, "train_version": train.get("version"),
             "eval_step": self.latest_eval_step, "eval_version": evaluation.get("version"),
-            "eval_history": [{"step": key[0], **{field: value for field, value in row.items() if field not in {"pairs", "bosses"}}}
+            "latest_eval_seed_coop": evaluation.get("seed_coop") if self.is_coop else None,
+            "eval_history": [{"step": key[0], **{field: value for field, value in row.items()
+                                                if field not in {"pairs", "bosses", "is_coop", "seed_coop"}}}
                              for key, row in reversed(self.evaluations)],
             "bosses": evaluation.get("bosses", {}),
             "status": activity(status, step, target, training_mtime, now), "last_activity_at": mtime or None,
@@ -1483,7 +1544,7 @@ class DashboardState:
                 raise QueryError("max_points must be an integer") from None
             for arm in arms:
                 arm.refresh()
-            return {"max_points": limit, "arms": [{"name": arm.name, "series": {
+            return {"max_points": limit, "arms": [{"name": arm.name, "is_coop": arm.is_coop, "series": {
                 key: downsample(points, limit) for key, points in arm.series.items()
             }, "chart_series": {
                 stream: {key: downsample(points, limit) for key, points in fields.items()}
@@ -1588,6 +1649,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         request = urlsplit(self.path)
+        if request.path in ("/coop", "/coop/"):
+            body = (b'<!doctype html><html lang="en"><meta charset="utf-8"><title>Co-op 2P</title>'
+                    b'<meta http-equiv="refresh" content="0; url=/#coop"><a href="/#coop">Co-op 2P</a></html>')
+            self.reply(HTTPStatus.OK, "text/html; charset=utf-8", body, cache_control="no-cache")
+            return
         if request.path in STATIC_FILES:
             filename, content_type = STATIC_FILES[request.path]
             body = (Path(__file__).resolve().parent / "static" / filename).read_bytes()

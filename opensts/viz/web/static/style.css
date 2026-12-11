@@ -121,6 +121,27 @@ main { margin-left: var(--sidebar-width); padding: 27px clamp(16px, 2.45vw, 40px
 .arm-pills button:hover, .legend button:hover { border-color: var(--muted) }
 .arm-pills button[aria-pressed="false"], .legend button[aria-pressed="false"] { color: var(--muted); background: transparent }
 .arm-pills button[aria-pressed="false"]::before, .legend button[aria-pressed="false"] .line-swatch { opacity: .35 }
+.coop-badge { border: 1px solid #DDD6FE; border-radius: 999px; padding: 0 5px; background: #F5F3FF; color: #7C3AED; white-space: nowrap }
+.coop-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 155px), 1fr)); gap: 8px; margin-bottom: 12px }
+.coop-kpis .tile-run { display: grid; gap: 2px }
+.coop-kpis .tile-run strong { font-size: clamp(12px, 1.25vw, 17px) }
+.coop-empty p { margin-top: 5px }
+.coop-synergy > summary { font-size: 14px; font-weight: 650 }
+.coop-synergy-run { min-width: 0; padding-top: 10px; margin-top: 10px; border-top: 1px solid var(--line) }
+.coop-bars { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr)); gap: 8px; margin: 7px 0 10px }
+.coop-bar-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 8px; border: 1px solid var(--line); border-radius: 7px; padding: 6px 8px; font-size: 11px }
+.coop-bar-row > span { grid-column: 1 / -1; color: var(--muted-deep) }
+.coop-bar-player { font: 11px/1.4 var(--mono) }
+.coop-bar-player meter { display: block; width: 100%; height: 6px; margin-top: 4px; appearance: none; border: none; border-radius: 999px; background: var(--panel-up) }
+.coop-bar-player meter::-webkit-meter-bar { height: 6px; border: none; border-radius: 999px; background: var(--panel-up) }
+.coop-bar-player meter::-webkit-meter-optimum-value { border-radius: 999px; background: var(--series-color) }
+.coop-bar-player meter::-moz-meter-bar { border-radius: 999px; background: var(--series-color) }
+.coop-seed-summary { font-size: 12px; color: var(--muted-deep) }
+.coop-seeds { display: flex; gap: 6px; overflow-x: auto; margin: 6px 0 0; padding: 0 0 5px; list-style: none }
+.coop-seed { flex: 0 0 172px; display: grid; gap: 2px; border: 1px solid var(--line); border-radius: 7px; padding: 6px 8px; background: var(--bg); font-size: 11px; overflow-wrap: anywhere }
+.coop-seed[data-win="true"] { background: var(--healthy-bg); border-color: var(--healthy-line) }
+.coop-seed small { font-size: 10px }
+#provenance-link { white-space: normal }
 .tone-0 { --series-color: #2563EB } .tone-1 { --series-color: #059669 } .tone-2 { --series-color: #D97706 } .tone-3 { --series-color: #7C3AED }
 .tone-4 { --series-color: #E11D48 } .tone-5 { --series-color: #0891B2 } .tone-6 { --series-color: #0F766E } .tone-7 { --series-color: #4F46E5 }
 .arm-label { color: var(--series-color); min-width: 0; overflow-wrap: anywhere }
@@ -149,8 +170,12 @@ main { margin-left: var(--sidebar-width); padding: 27px clamp(16px, 2.45vw, 40px
 .line-swatch.dashed { background: repeating-linear-gradient(90deg, var(--series-color) 0 3px, transparent 3px 5px) }
 .legend-value { color: var(--muted); font: 10px/1.5 var(--mono) }
 .chart-frame { position: relative; min-width: 0; margin-top: auto }
-.chart canvas { display: block; width: 100%; height: 230px }
-.chart canvas:first-child { cursor: crosshair; touch-action: pan-y }
+.chart canvas, .chart-svg { display: block; width: 100%; height: 230px }
+.chart canvas:first-child, .chart-svg { cursor: crosshair; touch-action: pan-y }
+.chart-svg text { fill: var(--muted); font: 10px var(--mono); dominant-baseline: central }
+.chart-svg .chart-svg-empty { font: 11px system-ui, sans-serif }
+.chart-svg-grid { stroke: var(--line); stroke-width: 1 }
+.chart-svg-series { overflow: hidden; stroke-linejoin: round; stroke-linecap: round }
 .chart canvas.chart-overlay { position: absolute; inset: 0; pointer-events: none }
 .chart-tooltip {
   position: absolute; z-index: 1; width: max-content; max-width: calc(100% - 8px); max-height: calc(100% - 8px);
@@ -247,7 +272,7 @@ dialog.chart-inspector { width: min(1440px, 96vw) }
 .dialog-actions { display: flex; gap: 5px; flex-shrink: 0 }
 .eyebrow { font-size: 11px; color: var(--muted); margin-bottom: 3px }
 .chart-inspector .chart { margin: 0 }
-.chart-inspector .chart canvas { height: 440px }
+.chart-inspector .chart canvas, .chart-inspector .chart-svg { height: 440px }
 #inspector-content > details { margin-top: 8px }
 pre { font: 11px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 400px; overflow: auto }
 .empty { padding: 12px 0; color: var(--muted); font-size: 12px }

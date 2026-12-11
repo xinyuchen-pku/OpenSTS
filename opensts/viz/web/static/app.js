@@ -43,17 +43,9 @@ function smoothValues(curve, weight) {
   return curve.smoothed;
 }
 
-function strokeCurve(ctx, { curve, first, last }, values, axis, width, opacity) {
+function* curvePoints({ curve, first, last }, values, { xx, yy }) {
   const { points } = curve;
-  if (last - first < 2) return;
-  const { xx, yy } = axis;
   const value = index => values ? values[index] : points[index].y;
-  ctx.strokeStyle = curve.color;
-  ctx.globalAlpha = opacity;
-  ctx.lineWidth = width;
-  ctx.setLineDash(curve.dash);
-  ctx.beginPath();
-  ctx.moveTo(xx(points[first].x), yy(value(first)));
   // Retain the first, last, and both extrema in each pixel column.
   for (let start = first; start < last;) {
     const column = Math.round(xx(points[start].x));
@@ -63,27 +55,84 @@ function strokeCurve(ctx, { curve, first, last }, values, axis, width, opacity) 
       if (value(end) < value(low)) low = end;
       if (value(end) > value(high)) high = end;
     }
-    for (const index of [start, Math.min(low, high), Math.max(low, high), end]) {
-      ctx.lineTo(xx(points[index].x), yy(value(index)));
+    yield [xx(points[start].x), yy(value(start))];
+    for (const index of [Math.min(low, high), Math.max(low, high)]) {
+      if (start < index && index < end) yield [xx(points[index].x), yy(value(index))];
     }
+    if (end > start) yield [xx(points[end].x), yy(value(end))];
     start = end + 1;
   }
+}
+
+function strokeCurve(ctx, item, values, axis, width, opacity) {
+  const { curve, first, last } = item;
+  if (last - first < 2) return;
+  ctx.strokeStyle = curve.color;
+  ctx.globalAlpha = opacity;
+  ctx.lineWidth = width;
+  ctx.setLineDash(curve.dash);
+  ctx.beginPath();
+  for (const point of curvePoints(item, values, axis)) ctx.lineTo(...point);
   ctx.stroke();
   ctx.setLineDash([]);
 }
 
-function drawGraph(canvas, curves, format, bounds, zoom, weight) {
-  const surface = plotCanvas(canvas);
-  if (!surface) return null;
+const hiddenSeriesHint = "All series hidden — click a legend item or Show all";
+
+function svgElement(tag, attributes = {}, text) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [key, value] of Object.entries(attributes)) node.setAttribute(key, value);
+  if (text != null) node.textContent = text;
+  return node;
+}
+
+function drawSvgGraph(svg, width, height, axis, ticks, labels, format) {
+  svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+  if (!axis) {
+    svg.replaceChildren(svgElement("text", { x: width / 2, y: height / 2, "text-anchor": "middle",
+      class: "chart-svg-empty" }, hiddenSeriesHint));
+    return;
+  }
+  const { left, right, top, bottom, yy, visible } = axis;
+  const grid = ticks.flatMap(y => [
+    svgElement("path", { d: `M${left} ${yy(y)}H${right}`, class: "chart-svg-grid" }),
+    svgElement("text", { x: left - 7, y: yy(y), "text-anchor": "end" }, format(y)),
+  ]);
+  const xLabels = labels.map(({ x, text }) => svgElement("text", { x, y: height - 11, "text-anchor": "middle" }, text));
+  const area = svgElement("svg", { x: left, y: top - 3, width: right - left, height: bottom - top + 6,
+    viewBox: `${left} ${top - 3} ${right - left} ${bottom - top + 6}`, class: "chart-svg-series" });
+  function drawLine(item, values, opacity, weight) {
+    const { curve, first, last } = item;
+    if (last - first === 1) {
+      const [[cx, cy]] = curvePoints(item, values, axis);
+      area.append(svgElement("circle", { cx, cy, r: 3, fill: curve.color }));
+      return;
+    }
+    const points = Array.from(curvePoints(item, values, axis), ([x, y]) => `${x.toFixed(2)},${y.toFixed(2)}`);
+    area.append(svgElement("polyline", { points: points.join(" "), fill: "none", stroke: curve.color,
+      "stroke-opacity": opacity, "stroke-width": weight, "stroke-dasharray": curve.dash.join(" ") || "none" }));
+  }
+  for (const item of visible) if (item.values) drawLine(item, null, .24, 1.1);
+  for (const item of visible) drawLine(item, item.values, 1, item.values ? 2.2 : 2);
+  svg.replaceChildren(...grid, ...xLabels, area);
+}
+
+function drawGraph(plot, curves, format, bounds, zoom, weight, svg = false) {
+  const surface = svg ? plot.getBoundingClientRect() : plotCanvas(plot);
+  if (!surface?.width || !surface.height) return null;
   const { ctx, width, height, ratio } = surface;
   if (!curves.length) {
+    if (svg) {
+      drawSvgGraph(plot, width, height, null);
+      return null;
+    }
     ctx.fillStyle = "#FCFAF6";
     ctx.fillRect(0, 0, width, height);
     ctx.fillStyle = "#766D61";
     ctx.font = "12px system-ui, sans-serif";
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    ctx.fillText("All series hidden — click a legend item or Show all", width / 2, height / 2, width - 16);
+    ctx.fillText(hiddenSeriesHint, width / 2, height / 2, width - 16);
     return null;
   }
   const dataMin = Math.min(...curves.map(({ points }) => points[0].x));
@@ -111,13 +160,24 @@ function drawGraph(canvas, curves, format, bounds, zoom, weight) {
     low -= padding;
     high += padding;
   }
-  ctx.font = '10px ui-monospace, SFMono-Regular, monospace';
+  if (ctx) ctx.font = '10px ui-monospace, SFMono-Regular, monospace';
+  const textWidth = text => ctx ? ctx.measureText(text).width : [...text].reduce((sum, char) => sum + (/[^\x00-\x7F]/.test(char) ? 10 : 6), 0);
   const ticks = Array.from({ length: 5 }, (_, i) => low + (high - low) * i / 4);
-  const left = Math.min(width * .34, Math.max(38, ...ticks.map(y => ctx.measureText(format(y)).width + 9)));
+  const left = Math.min(width * .34, Math.max(38, ...ticks.map(y => textWidth(format(y)) + 9)));
   const right = width - 11, top = 9, bottom = height - 25;
   const xx = x => left + (x - min) / (max - min) * (right - left);
   const yy = y => bottom - (y - low) / (high - low) * (bottom - top);
   const axis = { min, max, dataMin, dataMax, left, right, top, bottom, xx, yy, visible };
+  const columns = Math.min(5, Math.max(2, Math.floor((right - left) / 57)));
+  const labels = Array.from({ length: columns }, (_, i) => {
+    const x = min + (max - min) * i / (columns - 1);
+    const text = compact(x), half = textWidth(text) / 2;
+    return { x: clamp(xx(x), half + 1, width - half - 1), text };
+  });
+  if (svg) {
+    drawSvgGraph(plot, width, height, axis, ticks, labels, format);
+    return axis;
+  }
   ctx.strokeStyle = "#E2E8F0";
   ctx.fillStyle = "#64748B";
   ctx.lineWidth = 1 / ratio;
@@ -132,12 +192,7 @@ function drawGraph(canvas, curves, format, bounds, zoom, weight) {
     ctx.fillText(format(y), left - 7, line, left - 7);
   }
   ctx.textAlign = "center";
-  const columns = Math.min(5, Math.max(2, Math.floor((right - left) / 57)));
-  for (let i = 0; i < columns; i++) {
-    const x = min + (max - min) * i / (columns - 1);
-    const text = compact(x), half = ctx.measureText(text).width / 2;
-    ctx.fillText(text, clamp(xx(x), half + 1, width - half - 1), height - 11);
-  }
+  for (const { x, text } of labels) ctx.fillText(text, x, height - 11);
   ctx.save();
   ctx.beginPath();
   ctx.rect(left, top - 3, right - left, bottom - top + 6);
@@ -170,7 +225,7 @@ const seedText = seed => seed == null ? "—" : typeof seed === "object" ? JSON.
 const axes = { steps: [0, "累计入训步数"], version: [2, "更新版本"], time: [3, "训练历时（小时）"] };
 const pages = Object.fromEntries([...document.querySelectorAll("[data-tab]")].map(link => [link.dataset.tab, link]));
 const streams = { metrics: "训练", eval: "评估", hardware: "硬件" };
-const tabStreams = { compare: "metrics", train: "metrics", eval: "eval", systems: "hardware", insights: "eval" };
+const tabStreams = { compare: "metrics", coop: "metrics", train: "metrics", eval: "eval", systems: "hardware", insights: "eval" };
 const hiddenArms = new Set();
 const hiddenSeries = new Map();
 const zooms = new Map();
@@ -192,6 +247,7 @@ let timer;
 let busy = false;
 let refreshQueued = false;
 let pendingPage = false;
+let archiveReturn = "compare";
 
 function el(tag, text, className) {
   const node = document.createElement(tag);
@@ -207,7 +263,9 @@ function card(title, classes = "") {
 }
 
 const tone = index => `tone-${index % palette.length}`;
-const visibleArms = () => overview.arms.map((arm, index) => ({ arm, index })).filter(({arm}) => !hiddenArms.has(arm.name));
+const dashboardArms = () => overview.arms.map((arm, index) => ({ arm, index }))
+  .filter(({arm}) => currentTab() !== "coop" || arm.is_coop === true);
+const visibleArms = () => dashboardArms().filter(({arm}) => !hiddenArms.has(arm.name));
 const runName = index => overview.arms[index]?.name ?? `Run ${index + 1}`;
 const markArm = (index, name = runName(index)) => el("span", name, `arm-label ${tone(index)}`);
 const exportUrl = params => `/api/export?${new URLSearchParams(params)}`;
@@ -278,7 +336,8 @@ function graph(section, id, title, source, definitions, format = decimal, option
   hiddenSeries.set(id, hidden);
   const inspectStream = source === "eval" ? "eval" : source === "train" ? "metrics" : null;
   const zoomKey = `${id}:${mode}`;
-  const plot = { id, title, axisLabel, mode, format, bounds: options.bounds, curves, hidden, inspectStream, zoomKey };
+  const plot = { id, title, axisLabel, mode, format, bounds: options.bounds, curves, hidden, inspectStream, zoomKey,
+    svg: options.svg };
   const chart = chartCard(plot);
   section.append(chart.box);
   plots.push({ ...chart, search: [title, ...curves.map(curve => curve.label), ...(options.keys ?? [])].join(" ").toLowerCase() });
@@ -299,7 +358,7 @@ function nearestPoint({ curve, start, end }, x) {
 }
 
 function chartCard(plot, expanded = false) {
-  const { id, title, axisLabel, mode, format, bounds, curves, hidden, inspectStream, zoomKey } = plot;
+  const { id, title, axisLabel, mode, format, bounds, curves, hidden, inspectStream, zoomKey, svg } = plot;
   const activeCurves = () => curves.filter(curve => !hidden.has(curve.id));
   const box = el("article", null, "card chart");
   const heading = el("div", null, "chart-title");
@@ -321,7 +380,7 @@ function chartCard(plot, expanded = false) {
   }
 
   const frame = el("div", null, "chart-frame");
-  const canvas = el("canvas");
+  const canvas = svg ? svgElement("svg", { class: "chart-svg", role: "img" }) : el("canvas");
   canvas.id = expanded ? `expanded-chart-${id}` : `chart-${id}`;
   canvas.tabIndex = 0;
   const instruction = inspectStream ? "，回车查看原始记录" : "";
@@ -365,7 +424,7 @@ function chartCard(plot, expanded = false) {
     buttons.forEach((button, index) => {
       button.setAttribute("aria-pressed", String(!hidden.has(curves[index].id)));
     });
-    axis = drawGraph(canvas, active, format, bounds, zooms.get(zoomKey), Number(byId("smoothing").value));
+    axis = drawGraph(canvas, active, format, bounds, zooms.get(zoomKey), Number(byId("smoothing").value), svg);
     if (!axis) {
       drag = null;
       clearTimeout(clickTimer);
@@ -685,7 +744,8 @@ function renderCompare(root) {
   const both = [0, 1].every(index => visible.some(item => item.index === index));
   const a = overview.arms[0], b = overview.arms[1];
   charts(root, "评估与训练对比", [winChart, floorChart, trainFloor, throughput, stageTimes, valueEV, klChart]);
-  table(root, "各组最新记录", ["指标", ...visible.map(({arm}) => arm.name), ...(both ? [`${b.name} − ${a.name}`] : [])],
+  table(root, "各组最新记录", ["指标", ...visible.map(({arm}) => arm.is_coop ? `${arm.name} · 2P Co-op` : arm.name),
+    ...(both ? [`${b.name} − ${a.name}`] : [])],
     visible.length ? comparisonMetrics.map(([label, key, format, deltaFormat]) => {
       const cells = visible.map(({arm}) => format(arm[key]));
       if (!both) return [label, ...cells];
@@ -693,6 +753,158 @@ function renderCompare(root) {
       const positive = delta > 0 && key !== "t_ppo" && key !== "eta_seconds";
       return [label, ...cells, finite(delta) ? deltaBadge(deltaFormat(delta), positive) : "—"];
     }) : []);
+}
+
+const coopPlayers = (metric, suffix = "") => [0, 1].map(n => [`coop_p${n}_${metric}${suffix}`, `P${n}`]);
+const coopWins = [["coop_both_alive_win_rate", "双人存活通关"], ["coop_single_survivor_win_rate", "单人存活通关"]];
+const coopChartGroups = [
+  ["团队通关与关卡推进", [
+    ["team-win", "评估 · 团队通关率", "eval", [["win_rate", "团队通关"]], percent],
+    ["both-win", "评估 · 双人存活通关率", "eval", [coopWins[0]], percent],
+    ["carry-win", "评估 · 单人存活通关率", "eval", [coopWins[1]], percent],
+    ["floor", "评估 · 平均到达层数", "eval", [["floor_mean", "平均层数"]], withUnit("层")],
+    ["acts", "评估 · 到达第 2／3 幕的比例", "eval", [["reach_act2", "第 2 幕"], ["reach_act3", "第 3 幕"]], percent],
+  ]],
+  ["P0 与 P1 的存活、倒地与复活", [
+    ["train-wins", "训练 · 双人存活与单人存活通关率", "train", coopWins, percent],
+    ["survival", "训练 · P0 与 P1 结局存活率", "train", coopPlayers("alive_rate"), percent],
+    ["hp", "训练 · P0 与 P1 结局生命值比例", "train", [...coopPlayers("hp_frac"), ["coop_team_hp_frac", "全队"]], percent],
+    ["revives", "训练 · 每局战后复活次数", "train", [["coop_revives_mean", "复活"]], withUnit("次/局")],
+    ["deaths", "训练 · P0 与 P1 每局倒地次数", "train", coopPlayers("deaths", "_mean"), withUnit("次/局")],
+    ["combat-survival", "训练 · 战斗结束时的存活比例", "train", [
+      ["coop_combats_both_alive_rate", "双人存活"], ["coop_combats_single_survivor_rate", "单人存活"]], percent],
+  ]],
+  ["P0 与 P1 的经济、牌组与行动节奏", [
+    ["decks", "训练 · P0 与 P1 牌组大小", "train", coopPlayers("deck"), withUnit("张")],
+    ["turns", "训练 · P0 与 P1 每局行动回合数", "train", coopPlayers("turns", "_mean"), withUnit("回合/局")],
+    ["gold", "评估 · P0 与 P1 结局金币", "eval", coopPlayers("gold"), withUnit("金币")],
+    ["policy", "训练 · 策略熵与近似 KL", "train", [["entropy", "策略熵"], ["approx_kl", "近似 KL"]], decimal],
+    ["sps", "训练 · 每秒入训步数", "train", [["sps", "总吞吐"]], withUnit("步/秒")],
+  ]],
+];
+
+const coopPlayerMetrics = [
+  ["结局存活率", "alive_rate", percent], ["结局生命值比例", "hp_frac", percent],
+  ["结局牌组大小", "deck", withUnit("张")], ["每局倒地次数", "deaths_mean", withUnit("次/局")],
+];
+
+function coopKpis(root, arms) {
+  const tiles = [
+    ["团队评估通关率", arm => percent(arm.win_rate), arm => `评估版本 ${number(arm.eval_version)} · ${unit(arm.eval_step, "步")}`],
+    ["双人存活通关率", arm => percent(arm.coop_both_alive_win_rate), () => "占全部评估对局"],
+    ["单人存活通关率", arm => percent(arm.coop_single_survivor_win_rate), () => "占全部评估对局"],
+    ["平均到达层数", arm => unit(arm.floor_mean, "层"), arm => `第 2 幕 ${percent(arm.reach_act2)} · 第 3 幕 ${percent(arm.reach_act3)}`],
+    ...coopPlayerMetrics.map(([label, key, format]) => [`P0 与 P1 ${label}`,
+      arm => coopPlayers(key).map(([field]) => format(arm[field])).join(" / ")]),
+    ["每局战后复活次数", arm => unit(arm.coop_revives_mean, "次/局")],
+    ["战斗结束双人存活率", arm => percent(arm.coop_combats_both_alive_rate)],
+    ["训练吞吐", arm => unit(arm.sps, "步/秒"), arm => `累计 ${unit(arm.train_step, "步")} · 版本 ${number(arm.train_version)}`],
+  ];
+  const grid = el("section", null, "coop-kpis");
+  grid.setAttribute("aria-label", "双人运行最新评估与训练指标");
+  for (const [title, value, detail] of tiles) {
+    const tile = el("article", null, "tile");
+    tile.append(el("h3", title));
+    for (const {arm, index} of arms) {
+      const row = el("div", null, `tile-run ${tone(index)}`);
+      row.append(markArm(index), el("strong", value(arm)));
+      if (detail) row.append(el("small", detail(arm)));
+      tile.append(row);
+    }
+    grid.append(tile);
+  }
+  root.append(grid);
+}
+
+function coopSeedStrip(run, summary) {
+  if (!summary?.seeds?.length) {
+    run.append(el("p", "最近一次评估没有记录双人种子明细。", "muted"));
+    return;
+  }
+  const unclassified = summary.wins - summary.both_alive_wins - summary.single_survivor_wins;
+  const outcomes = [`通关 ${number(summary.wins)} 局`, `双人存活通关 ${number(summary.both_alive_wins)} 局`,
+    `单人存活通关 ${number(summary.single_survivor_wins)} 局`];
+  if (unclassified > 0) outcomes.push(`其余通关 ${number(unclassified)} 局`);
+  run.append(el("p", [`最近评估 · ${number(summary.total)} 局有种子记录`, ...outcomes].join(" · "), "coop-seed-summary"));
+  const strip = el("ul", null, "coop-seeds");
+  strip.tabIndex = 0;
+  strip.setAttribute("aria-label", `最近评估的 ${summary.seeds.length} 条种子明细，可横向滚动`);
+  for (const seed of summary.seeds) {
+    const survivalKnown = seed.p0_alive != null && seed.p1_alive != null;
+    const result = seed.win == null ? "无结果" : !seed.win ? "未通关" : !survivalKnown ? "通关"
+      : seed.p0_alive && seed.p1_alive ? "双人存活通关" : seed.p0_alive !== seed.p1_alive ? "单人存活通关" : "通关";
+    const item = el("li", null, "coop-seed");
+    item.dataset.win = String(seed.win);
+    const life = alive => alive == null ? "—" : alive ? "存活" : "倒地";
+    item.append(el("strong", `种子 ${seedText(seed.seed)}`), el("span", `${result} · ${unit(seed.floor, "层")}`),
+      el("small", `P0 ${life(seed.p0_alive)} · P1 ${life(seed.p1_alive)}`),
+      el("small", `复活 ${number(seed.revives)} 次 · P0 / P1 倒地 ${number(seed.p0_deaths)} / ${number(seed.p1_deaths)} 次`));
+    strip.append(item);
+  }
+  if (summary.total > summary.seeds.length) run.append(el("small", `显示前 ${number(summary.seeds.length)} 条种子明细`));
+  run.append(strip);
+}
+
+function coopSynergy(root, arms) {
+  const title = "P0 与 P1 配合与种子结果";
+  const panel = el("details", null, "card coop-synergy");
+  panel.open = !collapsedGroups.has(title);
+  panel.append(el("summary", title));
+  for (const {arm, index} of arms) {
+    const run = el("section", null, "coop-synergy-run");
+    const heading = el("h3");
+    heading.append(markArm(index));
+    run.append(heading);
+    const bars = el("div", null, "coop-bars");
+    for (const [label, key, format] of coopPlayerMetrics) {
+      const values = coopPlayers(key).map(([field]) => arm[field]);
+      const max = format === percent ? 1 : Math.max(1, ...values.filter(finite));
+      const row = el("div", null, "coop-bar-row");
+      row.append(el("span", label));
+      values.forEach((value, player) => {
+        const cell = el("div", null, `coop-bar-player ${tone(player)}`);
+        cell.append(el("span", `P${player} ${format(value)}`));
+        if (finite(value)) {
+          const bar = el("meter");
+          bar.max = max;
+          bar.value = value;
+          bar.setAttribute("aria-hidden", "true");
+          cell.append(bar);
+        }
+        row.append(cell);
+      });
+      bars.append(row);
+    }
+    run.append(bars);
+    coopSeedStrip(run, arm.latest_eval_seed_coop);
+    panel.append(run);
+  }
+  panel.addEventListener("toggle", () => {
+    if (!panel.isConnected) return;
+    if (panel.open) collapsedGroups.delete(title); else collapsedGroups.add(title);
+  });
+  root.append(panel);
+}
+
+function renderCoop(root) {
+  const arms = visibleArms();
+  if (!arms.length) {
+    const empty = card(dashboardArms().length ? "双人运行已隐藏" : "等待双人训练记录", "coop-empty");
+    const instructions = el("p", null, "muted");
+    if (dashboardArms().length) instructions.textContent = "用上方的运行按钮显示要查看的双人实验。";
+    else instructions.append("训练时使用 ", el("code", "--players 2"), "，并将该运行目录通过 ",
+      el("code", "--arm NAME=PATH"), " 加入 Training Hub，或放到面板监视的实验目录下。");
+    empty.append(instructions);
+    root.append(empty);
+    return;
+  }
+  coopKpis(root, arms);
+  coopSynergy(root, arms);
+  for (const [title, specs] of coopChartGroups) {
+    charts(root, title, specs.map(([id, label, stream, fields, format]) => [
+      `coop-${id}`, label, stream, fields, format, { svg: true, bounds: format === percent ? [0, 1] : undefined },
+    ]));
+  }
 }
 
 function renderTrain(root) {
@@ -1522,15 +1734,16 @@ function renderRuns(root) {
 
 function renderHeader() {
   const status = byId("state");
-  const running = overview.arms.filter(arm => arm.status === "Running").length;
-  const failed = overview.arms.some(arm => /^(failed|error)$/i.test(arm.recorded_state ?? arm.status));
-  status.dataset.state = running ? "training" : failed ? "failed" : overview.arms.some(arm => arm.activity_stale) ? "stalled" : "idle";
-  status.textContent = running ? `${running} 组训练中` : overview.arms.some(arm => arm.status === "Starting") ? "等待训练记录" : "当前无训练更新";
-  status.title = overview.arms.map(arm => `${arm.name} · ${arm.recorded_state ?? arm.status}`).join(" / ");
+  const arms = dashboardArms().map(({arm}) => arm);
+  const running = arms.filter(arm => arm.status === "Running").length;
+  const failed = arms.some(arm => /^(failed|error)$/i.test(arm.recorded_state ?? arm.status));
+  status.dataset.state = running ? "training" : failed ? "failed" : arms.some(arm => arm.activity_stale) ? "stalled" : "idle";
+  status.textContent = running ? `${running} 组训练中` : arms.some(arm => arm.status === "Starting") ? "等待训练记录" : "当前无训练更新";
+  status.title = arms.map(arm => `${arm.name} · ${arm.recorded_state ?? arm.status}`).join(" / ");
   byId("title").textContent = overview.title;
   document.title = overview.title;
   byId("connected").textContent = `最后刷新 ${clock(overview.updated_at)}`;
-  byId("run-profile").textContent = overview.arms.map(arm => [arm.name,
+  byId("run-profile").textContent = arms.map(arm => [arm.name,
     arm.devices.map(seedText).join(", ") || (finite(arm.num_gpus) ? `${arm.num_gpus} GPU` : ""), modelLabel(arm.model_shape)]
     .filter(Boolean).join(" · ")).join("  /  ");
 }
@@ -1543,15 +1756,18 @@ function updateExport() {
 function updateArms() {
   const selected = byId("export-arm");
   const previous = selected.value;
-  selected.replaceChildren(...overview.arms.map(arm => new Option(arm.name, arm.name)));
+  const arms = dashboardArms();
+  selected.replaceChildren(...arms.map(({arm}) => new Option(arm.name, arm.name)));
+  byId("download").parentElement.hidden = currentTab() === "coop" && !arms.length;
   if ([...selected.options].some(option => option.value === previous)) selected.value = previous;
   updateExport();
   const pillGroup = byId("arm-pills");
   const focused = pillGroup.contains(document.activeElement) ? document.activeElement.id : null;
-  pillGroup.replaceChildren(...overview.arms.map((arm, index) => {
+  pillGroup.replaceChildren(...arms.map(({arm, index}) => {
     const button = el("button", arm.name, tone(index));
     button.type = "button";
     button.id = `arm-pill-${index}`;
+    if (arm.is_coop) button.append(el("span", "2P Co-op", "coop-badge"));
     button.setAttribute("aria-pressed", String(!hiddenArms.has(arm.name)));
     button.addEventListener("click", () => {
       if (hiddenArms.has(arm.name)) hiddenArms.delete(arm.name); else hiddenArms.add(arm.name);
@@ -1565,7 +1781,8 @@ function updateArms() {
 }
 
 const views = {
-  compare: renderCompare, train: renderTrain, eval: renderEval, systems: renderSystems, runs: renderRuns, insights: renderInsights,
+  compare: renderCompare, coop: renderCoop, train: renderTrain, eval: renderEval, systems: renderSystems,
+  runs: renderRuns, insights: renderInsights,
   provenance: renderProvenance,
 };
 
@@ -1583,8 +1800,13 @@ function renderPage() {
   coverage.textContent = pages[tab].querySelector("span")?.textContent ?? "";
   coverage.hidden = !coverage.textContent;
   const isArchive = tab === "provenance";
-  const hasCharts = !isArchive && tab !== "runs" && tab !== "insights";
-  byId("dashboard-controls").hidden = byId("overview").hidden = byId("arm-pills").hidden = isArchive;
+  if (!isArchive) archiveReturn = tab;
+  const archiveLink = byId("provenance-link");
+  archiveLink.href = isArchive ? `#${archiveReturn}` : "#provenance";
+  archiveLink.textContent = isArchive ? "返回运行页面" : tab === "coop" ? "查看双人实验设置与可复现档案" : "Provenance & Settings";
+  const hasCharts = !isArchive && tab !== "runs" && tab !== "insights" && (tab !== "coop" || visibleArms().length > 0);
+  byId("dashboard-controls").hidden = byId("arm-pills").hidden = isArchive;
+  byId("overview").hidden = isArchive || tab === "coop";
   byId("search-label").hidden = byId("axis-label").hidden = byId("smoothing-control").hidden = !hasCharts;
   byId("insights-controls").hidden = tab !== "insights";
   plots = [];
@@ -1592,7 +1814,7 @@ function renderPage() {
   pendingPage = false;
   root.replaceChildren();
   root.classList.toggle("archive", isArchive);
-  if (overview.arms.length || tab === "insights" || isArchive) views[tab](root);
+  if (overview.arms.length || tab === "insights" || tab === "coop" || isArchive) views[tab](root);
   else root.append(el("p", "等待运行记录", "empty"));
   const feedback = el("p", "没有符合搜索条件的图表", "empty");
   feedback.id = "chart-search-feedback";
@@ -1669,7 +1891,9 @@ function bindDashboard() {
     byId("chart-filter").value = "";
     const stream = tabStreams[currentTab()];
     if (stream) byId("export-stream").value = stream;
-    updateExport();
+    if (overview.updated_at) renderHeader();
+    renderOverview();
+    updateArms();
     renderPage();
     refresh();
   });

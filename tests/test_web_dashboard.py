@@ -147,6 +147,87 @@ def test_series_sparsity_spikes_and_limit(experiment):
     assert request(dashboard, "/../server.py")[0] == 404
 
 
+@pytest.mark.parametrize("path", ["/coop", "/coop/"])
+def test_coop_routes(tmp_path, path):
+    status, headers, body = request(server.Dashboard(tmp_path), path)
+    assert status == 200
+    assert headers["Cache-Control"] == "no-cache"
+    assert headers.get_content_type() == "text/html"
+    assert b'http-equiv="refresh" content="0; url=/#coop"' in body
+    assert b'href="/#coop"' in body
+
+
+def test_coop_summary_and_series_keep_training_and_eval_separate(tmp_path):
+    duo = tmp_path / "duo"
+    solo = tmp_path / "solo"
+    duo.mkdir()
+    solo.mkdir()
+    (duo / "config.json").write_text('{"binary":{"players":2}}')
+    (solo / "config.json").write_text('{"binary":{"players":1}}')
+    coop_eval = {
+        "coop_both_alive_win_rate": 0.5, "coop_single_survivor_win_rate": 0.25,
+        "coop_p0_alive_rate": 0.75, "coop_p1_alive_rate": 0.5, "coop_p0_hp_frac": 0.55,
+        "coop_p1_hp_frac": 0.35, "coop_team_hp_frac": 0.45, "coop_p0_deck": 22, "coop_p1_deck": 31,
+        "coop_p0_gold": 90, "coop_p1_gold": 32, "coop_p0_deaths_mean": 0.5, "coop_p1_deaths_mean": 1.25,
+        "coop_revives_mean": 1.5, "coop_p0_turns_mean": 51.5, "coop_p1_turns_mean": 48,
+        "coop_combats_both_alive_rate": 0.8, "coop_combats_single_survivor_rate": 0.15,
+    }
+    coop_train = {key: value / 2 for key, value in coop_eval.items() if not key.endswith("_gold")}
+    train = {**coop_train, "run_win_rate": 0.41, "run_floor_mean": 20.5, "entropy": 0.72,
+             "approx_kl": 0.0012, "sps": 6500}
+    evaluation = {**coop_eval, "win_rate": 0.75, "floor_mean": 39, "reach_act2": 0.9, "reach_act3": 0.8}
+    episodes = [{"seed": index, "win": index % 4 != 3, "floor": 43, "act": 3, "coop": {
+        "p0_alive": index % 4 != 3, "p1_alive": index % 4 < 2, "revives": 1,
+        "p0_deaths": 1, "p1_deaths": 0, "p0_hp": 27, "p1_hp": 14,
+    }} for index in range(40)]
+    episodes.append({"seed": "missing-player-result", "win": True, "floor": 43, "act": 3,
+                     "p0_alive": 1, "revives": 0, "p0_deaths": 0})
+    jsonl(duo / "metrics.jsonl", {"step": 100, "version": 4, **train})
+    jsonl(duo / "eval.jsonl", {"step": 50, "version": 2, "seed_results": episodes[:1]},
+          {"step": 100, "version": 4, "coop_episodes": 41, "seed_results": episodes, **evaluation})
+    jsonl(solo / "metrics.jsonl", {"step": 100, "sps": 500})
+    jsonl(solo / "eval.jsonl", {"step": 100, "win_rate": 0.25, "seed_results": [{"seed": 1, "win": True, "floor": 40}]})
+    dashboard = server.Dashboard(tmp_path)
+    co, single = get_json(dashboard, "/api/overview")["arms"]
+    assert co["is_coop"] is True and single["is_coop"] is False
+    assert {key: co[key] for key in evaluation} == evaluation
+    assert {key: co[f"train_{key}" if key in coop_train else key] for key in train} == train
+    assert (co["train_step"], co["train_version"], co["eval_step"], co["eval_version"]) == (100, 4, 100, 4)
+    seeds = co["latest_eval_seed_coop"]
+    assert [seeds[k] for k in ("total", "wins", "both_alive_wins", "single_survivor_wins")] == [41, 31, 20, 10]
+    assert len(seeds["seeds"]) == 24
+    assert seeds["seeds"][2] == {"seed": 2, "win": True, "floor": 43, "p0_alive": True, "p1_alive": False,
+                                 "revives": 1, "p0_deaths": 1, "p1_deaths": 0}
+    assert all("seed_coop" not in row and "seed_results" not in row for row in co["eval_history"])
+    assert single["latest_eval_seed_coop"] is None
+    co, single = get_json(dashboard, "/api/series")["arms"]
+    assert co["is_coop"] is True and single["is_coop"] is False
+    for stream, metrics in (("train", train), ("eval", evaluation)):
+        fields = co["chart_series"][stream]
+        assert {key: fields[key][-1] for key in metrics} == {
+            key: [100, value, 4, None] for key, value in metrics.items()
+        }
+    assert not any(key.startswith("coop_") for fields in single["chart_series"].values() for key in fields)
+
+
+@pytest.mark.parametrize(("name", "config", "stream", "latest", "expected"), [
+    ("duo", {"players": 2}, "metrics", {}, True),
+    ("duo", {}, "metrics", {"coop_episodes": 3}, True),
+    ("duo", {}, "eval", {"coop_both_alive_win_rate": 0}, True),
+    ("Policy-CoOp", {}, "metrics", {}, True),
+    ("Policy-2P", {}, "metrics", {}, True),
+    ("solo", {"players": 1}, "eval", {"coop_episodes": 0, "coop_both_alive_win_rate": None}, False),
+])
+def test_coop_detection_uses_config_latest_records_or_name(tmp_path, name, config, stream, latest, expected):
+    run = tmp_path / name
+    run.mkdir()
+    (run / "run.json").write_text(json.dumps({"config": config}))
+    jsonl(run / f"{stream}.jsonl", {"step": 1, "coop_episodes": 1}, {"step": 2, **latest})
+    dashboard = server.Dashboard(tmp_path)
+    for endpoint in ("overview", "series"):
+        assert get_json(dashboard, f"/api/{endpoint}")["arms"][0]["is_coop"] is expected
+
+
 def test_startup_partial_append_and_native_opensts(tmp_path):
     path = tmp_path / "custom"
     dashboard = server.Dashboard(tmp_path, [("Native run", path)])
@@ -220,12 +301,18 @@ def test_static_assets_are_served_and_javascript_parses_when_node_is_available(t
     assets.feed(body.decode())
     assert sorted(assets.urls) == ["app.js", "style.css"]
     assert assets.inspectors == ["inspector-title"]
-    assert assets.tabs == [(tab, f"#{tab}") for tab in ("compare", "train", "eval", "systems", "runs", "insights", "provenance")]
+    assert assets.tabs == [(tab, f"#{tab}") for tab in ("compare", "coop", "train", "eval", "systems", "runs", "insights", "provenance")]
+    assert '<a data-tab="coop" href="#coop">Co-op 2P <span>双人协同训练</span></a>' in html
     for path, mime in (("app.js", "text/javascript"), ("style.css", "text/css")):
         code, headers, body = request(dashboard, f"/{path}")
         assert (code, headers.get_content_type()) == (200, mime)
         assert body
         assert all(word not in body.decode().casefold() for word in banned)
+        if path == "app.js":
+            assert all(text in body.decode() for text in (
+                "coop: renderCoop", "coopChartGroups", "coop_both_alive_win_rate", "coop_single_survivor_win_rate",
+                "coop_revives_mean", "coopPlayers(\"turns\"", "svg: true", "Hide all", "Show all",
+            ))
     node = shutil.which("node")
     if node:
         script = Path(server.__file__).parent / "static" / "app.js"
