@@ -22,6 +22,8 @@ MAX_CONSECUTIVE_LANE_FAILURES = 16
 MODE_COMBAT, MODE_RUN = 0, 1
 # Compact protocol enum values.
 USE_POTION, DISCARD_POTION, MAP = 3, 4, 11
+REWARDS, SHOP = 5, 8
+CLAIM_REWARD, BUY = 10, 14
 REFERENCE_MAP = 1
 CREATURE, POTION, COMBAT_STAT, ALLY, ENEMY = 2, 6, 15, 1, 2
 ROOM_IDS = {"Monster": 1, "Elite": 2, "Boss": 3}
@@ -170,9 +172,79 @@ def _enemy_left(frame):
     return hp / maximum if maximum > 0 else 0.0
 
 
-def _potions_held(frame):
+def _held_potion_mask(frame):
     ti = frame.tok_ints
-    return int(((ti[:, 0] == POTION) & (ti[:, 2] == ALLY)).sum())
+    return (ti[:, 0] == POTION) & (ti[:, 2] == ALLY)
+
+
+def _potions_held(frame):
+    return int(_held_potion_mask(frame).sum())
+
+
+def _picked_potion(before, after, action):
+    if (before.decision_kind, action[0]) not in ((REWARDS, CLAIM_REWARD), (SHOP, BUY)):
+        return False
+    ref, content = action[1], action[3]
+    ids = {content}
+    if 0 <= ref < len(before.tok_ints):
+        ids.add(before.tok_ints[ref, 1])
+    before_ids = before.tok_ints[_held_potion_mask(before), 1]
+    after_ids = after.tok_ints[_held_potion_mask(after), 1]
+    return any((after_ids == ident).sum() > (before_ids == ident).sum() for ident in ids if ident > 0)
+
+
+def _player_creature_rows(frame):
+    ti, tf = getattr(frame, "tok_ints", None), getattr(frame, "tok_feats", None)
+    if ti is None or tf is None or not len(ti):
+        return ()
+    return np.flatnonzero((ti[:, 0] == CREATURE) & (ti[:, 2] == ALLY) & (tf[:, 5] > 0.5))
+
+
+def _team_player_vitals(frame) -> list[tuple[float, float]] | None:
+    players = _player_creature_rows(frame)
+    if len(players) == 1:
+        return None
+    if getattr(frame, "done", False) and getattr(frame, "victory", False):
+        # VictoryRoom clears creature HP (and may omit creature tokens). The trailer preserves the final vitals.
+        coop = (getattr(frame, "extra", None) or {}).get("coop")
+        if isinstance(coop, dict) and (len(players) >= 2 or coop.get("players", 0) >= 2):
+            vitals = [(coop.get(f"p{i}_hp"), coop.get(f"p{i}_max_hp")) for i in range(2)]
+            if all(isinstance(hp, (int, float)) and isinstance(mhp, (int, float)) and mhp > 0
+                   for hp, mhp in vitals):
+                return [(max(0.0, float(hp)), float(mhp)) for hp, mhp in vitals]
+    if len(players) < 2:
+        return None
+    return [(max(0.0, float(frame.tok_feats[i, 0])), max(1.0, float(frame.tok_feats[i, 1]))) for i in players]
+
+
+def _player_signatures(frame, players):
+    """Put the active creature first regardless of its token position."""
+    return tuple(signature for _, signature in sorted(
+        (frame.tok_feats[i, 15] > 0.5,
+         (int(frame.tok_ints[i, 1]), float(frame.tok_feats[i, 0]), float(frame.tok_feats[i, 1])))
+        for i in players))
+
+
+def _potion_discard_window_ended(before, after, action, gained):
+    players = _player_creature_rows(before)
+    if len(players) < 2:
+        return False
+    previous = _player_signatures(before, players)
+    current = _player_signatures(after, _player_creature_rows(after))
+    if before.floor != after.floor or before.act != after.act or len(current) != len(previous):
+        return True
+    # Distinct creature IDs identify the current player even if their HP changes.
+    if sum(ident == previous[0][0] for ident, _, _ in previous) == 1:
+        return current[0][0] != previous[0][0]
+    if current != previous:
+        return True
+    if previous.count(previous[0]) == 1:
+        return False
+    # If both creatures look identical, only a confirmed pickup can explain an
+    # increase in held potions without assuming which player owns them.
+    if gained == 1 and _picked_potion(before, after, action):
+        return False
+    return gained > 0 or before.decision_kind != after.decision_kind
 
 
 def _deck_view(frame):
@@ -193,6 +265,13 @@ def hp_potential(settings, hp, maximum, initial_max):
     fraction = min(1.0, max(0.0, hp / max(1.0, maximum)))
     return settings.run_hp_shaping * maximum / initial_max * (
         fraction + settings.hp_concavity * fraction * (1.0 - fraction))
+
+
+def _frame_hp_potential(settings, frame, initial_max):
+    vitals = _team_player_vitals(frame)
+    if vitals is None:
+        return hp_potential(settings, frame.hp, frame.max_hp, initial_max)
+    return sum(hp_potential(settings, hp, maximum, initial_max) for hp, maximum in vitals) / len(vitals)
 
 
 @dataclass
@@ -216,6 +295,7 @@ class EpisodeState:
     bosses: list = field(default_factory=list)
     enemy_start: dict = field(default_factory=dict)
     stage: int = 0
+    team_hp_start: float | None = None
 
 
 def combat_reward(settings, state, before, after, win):
@@ -244,8 +324,8 @@ def run_reward(settings, state, before, after, terminal, win, combat_win):
         if not any(act == 2 for act, _ in state.bosses):
             reward += settings.act3_boss_reward
     if settings.run_hp_shaping:
-        reward += hp_potential(settings, after.hp, after.max_hp, state.max_hp) - hp_potential(
-            settings, before.hp, before.max_hp, state.max_hp)
+        reward += _frame_hp_potential(settings, after, state.max_hp) - _frame_hp_potential(
+            settings, before, state.max_hp)
     if terminal:
         reward += settings.victory_reward + settings.act3_boss2_reward if win else settings.lose_reward
     return reward
@@ -547,7 +627,13 @@ class RolloutActor:
         self.frames[lane] = frame
         self._future_current[lane] = None
         state = self.episodes[lane]
-        state.hp_start, state.max_hp = frame.hp, max(1, frame.max_hp)
+        vitals = _team_player_vitals(frame)
+        if vitals is None:
+            state.hp_start, state.max_hp = frame.hp, max(1, frame.max_hp)
+        else:
+            state.team_hp_start = sum(hp for hp, _ in vitals) / len(vitals)
+            state.hp_start = int(round(state.team_hp_start))
+            state.max_hp = max(1, int(round(sum(maximum for _, maximum in vitals) / len(vitals))))
         state.floor, state.act = frame.floor, frame.act
         if self.settings.shaped_rewards:
             state.held = _potions_held(frame)
@@ -599,10 +685,13 @@ class RolloutActor:
                 if action[0] == DISCARD_POTION:
                     state.pending_discards.append((self.collection, row))
                 held = _potions_held(after)
-                if held > state.held:
-                    del state.pending_discards[:held - state.held]
+                gained = held - state.held
+                discard_window_ended = bool(state.pending_discards) and _potion_discard_window_ended(
+                    before, after, action, gained)
+                if gained > 0 and not discard_window_ended:
+                    del state.pending_discards[:gained]
                 state.held = held
-                if end or after.decision_kind == MAP:
+                if end or after.decision_kind == MAP or discard_window_ended:
                     for collection, pending in state.pending_discards:
                         if collection == self.collection and pending != row:
                             rows["reward"][pending] -= settings.potion_discard_penalty
@@ -658,7 +747,15 @@ class RolloutActor:
         rows["mode"][row] = MODE_COMBAT if practice else MODE_RUN
         rows["stuck"][row] = stuck
         rows["run_return"][row] = state.total_reward if end else 0.0
-        rows["hp_delta"][row] = (after.hp - state.hp_start) / state.max_hp if end else 0.0
+        hp_delta = 0.0
+        if end:
+            vitals = _team_player_vitals(after)
+            if vitals is None:
+                hp_delta = (after.hp - state.hp_start) / state.max_hp
+            else:
+                initial_hp = state.team_hp_start if state.team_hp_start is not None else state.hp_start
+                hp_delta = (sum(hp for hp, _ in vitals) / len(vitals) - initial_hp) / state.max_hp
+        rows["hp_delta"][row] = hp_delta
         rows["combat_end"][row] = resolved_combat
         rows["combat_win"][row] = combat_end and combat_win
         rows["combat_room"][row] = state.room if before.in_combat or instantaneous else 0
@@ -801,8 +898,8 @@ class RolloutActor:
 class FutureObservation:
     in_combat: bool
     key: tuple[int, int]
-    hp: int
-    max_hp: int
+    hp: int | float | None
+    max_hp: int | float
     done: bool
     victory: bool
     stuck: bool
@@ -816,7 +913,13 @@ class FutureObservation:
         in_combat = bool(header[11]) if len(header) > 11 else bool(getattr(frame, "in_combat", False))
         key = (int(header[7]) if len(header) > 7 else int(getattr(frame, "floor", 0)),
                int(header[23]) if len(header) > 23 else 0)
-        return cls(in_combat, key, getattr(frame, "hp", None), getattr(frame, "max_hp", 1),
+        vitals = _team_player_vitals(frame)
+        if vitals is None:
+            hp, max_hp = getattr(frame, "hp", None), getattr(frame, "max_hp", 1)
+        else:
+            hp = sum(h for h, _ in vitals)
+            max_hp = max(1.0, sum(m for _, m in vitals))
+        return cls(in_combat, key, hp, max_hp,
                    bool(getattr(frame, "done", False)), bool(getattr(frame, "victory", False)),
                    bool(getattr(frame, "stuck", False)) or stuck, _enemy_left(frame) if in_combat else 0.0)
 

@@ -1,4 +1,4 @@
-"""Co-op host, checkpoint compatibility, and episode telemetry tests."""
+"""Co-op host, rollout, checkpoint compatibility, and episode telemetry tests."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -6,8 +6,10 @@ from dataclasses import replace
 import json
 from pathlib import Path
 import socket
+from struct import pack
 import sys
 from time import monotonic, sleep
+from types import SimpleNamespace
 
 from fake_sts2_binary_host import frame
 import numpy as np
@@ -15,7 +17,7 @@ import pytest
 import torch
 
 from opensts.env.backends.sts2_csharp import STS2BinaryConfig, STS2BinaryHost, STS2Runtime, TURBO_FLAGS
-from opensts.env.backends.sts2_protocol import parse_sts2_frame
+from opensts.env.backends.sts2_protocol import STS2Frame, parse_sts2_frame
 from opensts.env.shm_ring import OBS_FIELDS, rollout_fields
 from opensts.models.ema import ExponentialMovingAverage
 from opensts.models.sts2_entity_transformer import (ALLY, CREATURE, STS2EntityTransformer, STS2ModelConfig,
@@ -23,7 +25,9 @@ from opensts.models.sts2_entity_transformer import (ALLY, CREATURE, STS2EntityTr
 from opensts.trainers import fast_ddp_trainer as trainer
 from opensts.trainers import sts2_remote
 from opensts.trainers.sts2_cli import _train_args, add_sts2_commands
-from opensts.trainers.sts2_rollout import CPUInference, RolloutActor
+from opensts.trainers.sts2_rollout import (BUY, CLAIM_REWARD, DISCARD_POTION, MAP, POTION, REWARDS, SHOP,
+                                          ActorSettings, CPUInference, EpisodeState, FutureObservation, RolloutActor,
+                                          _label_fight, hp_potential, run_reward)
 
 
 CPU = torch.device("cpu")
@@ -45,6 +49,164 @@ EXPECTED = dict(coop_episodes=3, coop_both_alive_win_rate=1/3, coop_single_survi
                 coop_p0_gold=70, coop_p1_gold=90, coop_p0_deaths_mean=1, coop_p1_deaths_mean=1,
                 coop_revives_mean=1, coop_p0_turns_mean=11, coop_p1_turns_mean=12,
                 coop_combats_both_alive_rate=1/2, coop_combats_single_survivor_rate=4/9)
+
+
+def _player_frame(vitals=((70, 80), (20, 80)), *, player_ids=(2, 2), active=0, decision=1, action=1,
+                  action_content=0, potions=(), done=False, victory=False, extra=None):
+    # Model the perspective change by putting self first and marking the teammate.
+    order = (active, *(i for i in range(len(vitals)) if i != active))
+    token_ints = [(CREATURE, player_ids[i], ALLY, -1, 0) for i in order]
+    token_ints += [(CREATURE, 3, ALLY, -1, 0), (CREATURE, 4, 2, -1, 0)]
+    token_ints += [(POTION, potion, ALLY, 0, 0) for potion in potions]
+    token_feats = np.zeros((len(token_ints), 20), dtype=np.float32)
+    for row, i in enumerate(order):
+        token_feats[row, :2] = vitals[i]
+        token_feats[row, [3, 5, 15]] = [vitals[i][0] > 0, 1, i != active]
+    # An ally summon and an enemy must never contribute to team vitals.
+    token_feats[len(order), :4] = [30, 30, 0, 1]
+    token_feats[len(order) + 1, :6] = [50, 50, 0, 1, 0, 1]
+    header = np.zeros(34, dtype=np.int32)
+    header[:13] = [23, decision, len(token_ints), int(not done), done, victory, 2, 7,
+                   *vitals[active], 0, decision == 1 and not done, int(victory)]
+    candidates = np.array([[action, -1, 0, action_content, 0]], dtype=np.int32)[:header[3]]
+    return STS2Frame(header, np.array(token_ints, dtype=np.int32), token_feats,
+                     np.zeros((len(token_ints), 2), dtype=np.float32), candidates,
+                     np.zeros((len(candidates), 12), dtype=np.float32), extra=extra or {})
+
+
+def _rollout_settings():
+    return ActorSettings(1, 11, 12, 0, 4, 0, 100, 5, shaped_rewards=True, run_hp_shaping=0.9)
+
+
+def _rollout_actor(first):
+    rows = {name: np.zeros((5, *shape), dtype=dtype) for name, (dtype, shape) in
+            rollout_fields(DIMS["max_tokens"], DIMS["max_actions"]).items()}
+    env = SimpleNamespace(config=STS2BinaryConfig(players=2))
+    actor = RolloutActor(env, rows, STS2ModelConfig(**DIMS), _rollout_settings(), None)
+    actor.resetting.add(0)
+    actor._receive_reset(0, first)
+    return actor, rows
+
+
+@pytest.mark.parametrize("player", [0, 1])
+@pytest.mark.parametrize("change", [0, -10, 10])
+def test_coop_run_hp_shaping_is_exact_across_perspective_switch(player, change):
+    settings = _rollout_settings()
+    before = ((70, 80), (20, 80))
+    after = tuple((hp + (change if i == player else 0), mhp) for i, (hp, mhp) in enumerate(before))
+    state = EpisodeState(floor=7, act=2, max_hp=80)
+    potential_before = sum(hp_potential(settings, hp, mhp, 80) for hp, mhp in before) / 2
+    potential_after = sum(hp_potential(settings, hp, mhp, 80) for hp, mhp in after) / 2
+    expected = potential_after - potential_before
+    assert np.sign(expected) == np.sign(change)
+    for active in (0, 1):
+        assert run_reward(settings, state, _player_frame(before, active=active),
+                          _player_frame(after, active=1 - active), False, False, False) == expected
+
+
+def test_coop_victory_uses_pre_victory_hp_for_reward_labels_and_episode_delta():
+    # Odd total starting HP verifies that run telemetry preserves the exact mean.
+    before = _player_frame(((71, 80), (20, 60)))
+    after = _player_frame(((0, 0), (0, 0)), active=1, decision=0, done=True, victory=True,
+                          extra={"coop": BOTH | dict(p0_hp=71, p1_hp=20)})
+    actor, rows = _rollout_actor(before)
+    state, settings = actor.episodes[0], actor.settings
+    assert (state.hp_start, state.max_hp) == (46, 70)
+    assert actor._record_transition(0, 0, after, 1) == (True, True)
+    assert rows["reward"][0] == settings.victory_reward + settings.act3_boss2_reward
+    assert rows["hp_delta"][0] == 0.0
+    summary = FutureObservation.from_frame(after)
+    assert (summary.hp, summary.max_hp) == (91.0, 140.0)
+
+
+def test_coop_episode_hp_delta_counts_damage_to_the_inactive_player():
+    actor, rows = _rollout_actor(_player_frame(((71, 80), (20, 60)), active=1))
+    after = _player_frame(((61, 80), (20, 60)), active=1, decision=0, done=True)
+    assert actor._record_transition(0, 0, after, 1) == (True, True)
+    assert rows["hp_delta"][0] == np.float32(-5 / 70)
+
+
+@pytest.mark.parametrize("damaged", [None, 0, 1], ids=["no-damage", "p0-damage", "p1-damage"])
+def test_coop_future_hp_target_counts_damage_across_perspective_switches(damaged):
+    before = FutureObservation.from_frame(_player_frame(active=0))
+    swapped = FutureObservation.from_frame(_player_frame(active=1))
+    vitals = tuple((hp - (10 if i == damaged else 0), 80) for i, hp in enumerate((70, 20)))
+    after = FutureObservation.from_frame(_player_frame(vitals, active=0))
+    assert before.hp == swapped.hp == 90.0
+    damage = 0 if damaged is None else 10
+    assert after.hp == 90.0 - damage
+    assert before.max_hp == swapped.max_hp == after.max_hp == 160.0
+    valid, target = _label_fight([before, swapped], [0, 0], [0, 0], after, 0, 1, complete=False, lost=False)
+    np.testing.assert_array_equal(valid, [True, True])
+    np.testing.assert_array_equal(target[:, 1], np.array([0, -damage / 160], dtype=np.float32))
+
+
+@pytest.mark.parametrize("vitals", [((70, 80), (20, 80)), ((70, 80), (70, 80))],
+                         ids=["different-hp", "identical-creatures"])
+@pytest.mark.parametrize("held_by_teammate", [(9, 10), (9,)], ids=["two-potions", "one-potion"])
+def test_coop_potion_handoff_cannot_cancel_a_discard(vitals, held_by_teammate):
+    actor, rows = _rollout_actor(_player_frame(vitals, decision=REWARDS, action=DISCARD_POTION, potions=(8,)))
+    actor._record_transition(0, 0, _player_frame(vitals, decision=REWARDS, action=CLAIM_REWARD,
+                                                action_content=12), 1)
+    assert rows["reward"][0] == 0.0
+    # The chosen reward (content ID 12) was not a potion. P1 already owned these potions.
+    actor._record_transition(0, 1, _player_frame(vitals, active=1, decision=REWARDS, action=CLAIM_REWARD,
+                                                action_content=11, potions=held_by_teammate), 1)
+    # P1 then genuinely claims a potion. This cannot cover P0's earlier discard.
+    actor._record_transition(0, 2, _player_frame(vitals, active=1, decision=MAP,
+                                                potions=(*held_by_teammate, 11)), 1)
+    np.testing.assert_array_equal(rows["reward"][:3], np.array([-actor.settings.potion_discard_penalty, 0, 0],
+                                                              dtype=np.float32))
+    assert actor.episodes[0].total_reward == -actor.settings.potion_discard_penalty
+
+
+@pytest.mark.parametrize("decision,acquire", [(REWARDS, CLAIM_REWARD), (SHOP, BUY)])
+@pytest.mark.parametrize("teammate_hp", [20, 70])
+def test_coop_same_player_can_replace_a_discarded_potion(decision, acquire, teammate_hp):
+    vitals = ((70, 80), (teammate_hp, 80))
+    actor, rows = _rollout_actor(_player_frame(vitals, decision=decision, action=DISCARD_POTION, potions=(8,)))
+    actor._record_transition(0, 0, _player_frame(vitals, decision=decision, action=acquire, action_content=9), 1)
+    actor._record_transition(0, 1, _player_frame(vitals, decision=MAP, potions=(9,)), 1)
+    np.testing.assert_array_equal(rows["reward"][:2], [0.0, 0.0])
+    assert actor.episodes[0].pending_discards == []
+
+
+def test_coop_same_player_can_replace_a_potion_when_hp_changes_on_pickup():
+    player_ids = (2, 5)
+    actor, rows = _rollout_actor(_player_frame(player_ids=player_ids, decision=REWARDS, action=DISCARD_POTION,
+                                               potions=(8,)))
+    actor._record_transition(0, 0, _player_frame(player_ids=player_ids, decision=REWARDS, action=CLAIM_REWARD,
+                                                action_content=9), 1)
+    healed = _player_frame(((75, 80), (20, 80)), player_ids=player_ids, decision=MAP, potions=(9,))
+    actor._record_transition(0, 1, healed, 1)
+    assert rows["reward"][0] == 0.0
+    assert rows["reward"][1] > 0.0
+    assert actor.episodes[0].pending_discards == []
+
+
+@pytest.mark.parametrize("hp,maximum,done,victory", [(61, 86, False, False), (0, 0, True, True),
+                                                     (0, 80, True, False)])
+def test_single_player_run_reward_and_observation_match_legacy_bits(hp, maximum, done, victory):
+    settings = _rollout_settings()
+    before = _player_frame(((53, 80),))
+    after = _player_frame(((hp, maximum),), done=done, victory=victory, extra={"coop": BOTH})
+    # The one player token deliberately disagrees with the header.
+    before.tok_feats[0, :2] = [65, 100]
+    after.tok_feats[0, :2] = [15, 30]
+    after.header[7] = 8
+    state = EpisodeState(floor=7, act=2, max_hp=80, room=3, combat_act=2)
+    expected = settings.floor_reward
+    if not done:
+        expected += settings.act3_boss_reward
+    expected += (hp_potential(settings, after.hp, after.max_hp, state.max_hp)
+                 - hp_potential(settings, before.hp, before.max_hp, state.max_hp))
+    if done:
+        expected += settings.victory_reward + settings.act3_boss2_reward if victory else settings.lose_reward
+    assert pack("d", run_reward(settings, state, before, after, done, victory, True)) == pack("d", expected)
+    for observed, legacy in [(FutureObservation.from_frame(before), (53, 80)),
+                             (FutureObservation.from_frame(after), (hp, maximum))]:
+        assert (observed.hp, observed.max_hp) == legacy
+        assert type(observed.hp) is type(observed.max_hp) is int
 
 
 def _coop_metrics(row):
