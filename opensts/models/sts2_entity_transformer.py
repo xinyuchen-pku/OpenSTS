@@ -97,6 +97,9 @@ class _EncodedObservation(NamedTuple):
     ids: Tensor
     kinds: Tensor
     draw_mask: Tensor
+    legacy_context: Tensor | None = None
+    legacy_mask: Tensor | None = None
+    is_2p: Tensor | None = None
 
 
 def _native_sdpa(q: Tensor, k: Tensor, v: Tensor, padded_mask: Tensor) -> Tensor:
@@ -186,7 +189,7 @@ def load_pretrained_weights(model, checkpoint_path, *, content_names=None):
             weight = aligned
         if expected is not None and weight.shape == expected.shape:
             matched[mapped] = weight
-        else:
+        elif expected is None or not mapped.startswith("coop_"):
             extra.append(name)
 
     result = model.load_state_dict(matched, strict=False)
@@ -205,6 +208,10 @@ def _zero_linear(input_width: int, output_width: int, *, bias: bool = False) -> 
     return layer
 
 
+def _zero_embedding(entries: int, width: int) -> nn.Embedding:
+    return nn.Embedding(entries, width, _weight=torch.zeros(entries, width))
+
+
 def _score_head(input_width: int, hidden_width: int, output_width: int = 1) -> nn.Sequential:
     return nn.Sequential(nn.Linear(input_width, hidden_width), nn.GELU(), nn.Linear(hidden_width, output_width))
 
@@ -221,10 +228,33 @@ N_POOLS, FUTURE_SLOTS = 5, 3 * 5 * 8 * 2
 
 def _teammate_features(kind, zone, tok_feats, tok_mask):
     hp, max_hp, block, alive = tok_feats[..., :4].unbind(-1)
-    ally_mask = tok_mask & (kind == CREATURE) & (zone == ALLY) & (tok_feats[..., 15] > 0.5)
-    features = torch.stack((hp / max_hp.clamp_min(1), alive, _squash(block), torch.ones_like(hp)), dim=-1)
+    ally_mask = _player_rows(kind, zone, tok_feats, tok_mask) & (tok_feats[..., 15] > 0.5)
+    max_hp = max_hp.clamp_min(1)
+    energy, max_energy, p1_ready, gold = tok_feats[..., 6:10].unbind(-1)
+    features = torch.stack(((hp / max_hp).clamp(0, 1), (block / max_hp).clamp(0, 10), alive.clamp(0, 1),
+                            (energy / 5).clamp(0, 10), (max_energy / 5).clamp(0, 10), p1_ready.clamp(0, 1),
+                            (gold / 300).clamp(0, 10), tok_feats[..., 12].clamp(0, 1)), dim=-1)
+    features = torch.nan_to_num(features)
     features = features.masked_fill(~ally_mask[..., None], 0)
     return features, _masked_mean(features, ally_mask)
+
+
+def _player_rows(kind, zone, raw, tok_mask):
+    return tok_mask & (kind == CREATURE) & (zone == ALLY) & (raw[..., 5] > 0.5)
+
+
+def _token_player_slots(kind, zone, owner, raw, tok_mask):
+    players = _player_rows(kind, zone, raw, tok_mask)
+    p0 = players & (raw[..., 15] <= 0.5)
+    p1 = players & (raw[..., 15] > 0.5)
+    is_2p = p1.any(1)
+    p0_idx = p0.float().argmax(1)
+    p1_idx = p1.float().argmax(1)
+    owned = owner >= 0
+    p1_token = is_2p[:, None] & tok_mask & (p1 | (owned & (owner == p1_idx[:, None])))
+    p0_token = (is_2p[:, None] & p0.any(1)[:, None] & tok_mask & ~p1_token
+                & (p0 | (owned & (owner == p0_idx[:, None]))))
+    return torch.where(p1_token, 2, torch.where(p0_token, 1, 0)), is_2p
 
 
 class EntityAttentionBlock(nn.Module):
@@ -325,8 +355,13 @@ class STS2EntityTransformer(nn.Module):
             self.register_buffer("value_edges", edges, persistent=False)
             self.register_buffer("value_centers", (edges[1:] + edges[:-1]) * 0.5, persistent=False)
         if config.obs_coop:
-            self.coop_ally_proj = _zero_linear(4, width)
-            self.coop_summary_proj = _zero_linear(4, width)
+            self.coop_ally_proj = _zero_linear(8, width)
+            self.coop_summary_proj = _zero_linear(8, width)
+            self.coop_owner_emb = _zero_embedding(3, width)
+            self.coop_act_owner_emb = _zero_embedding(3, width)
+            if config.reference_features:
+                self.coop_p1_pool_emb = nn.Parameter(torch.zeros(1, N_POOLS, width))
+                self.coop_p1_pool_n = nn.Parameter(torch.zeros(1, N_POOLS, width))
 
     def _init_compact(self):
         config = self.config
@@ -355,15 +390,20 @@ class STS2EntityTransformer(nn.Module):
 
     def _forward_compact(self, header, tok_ints, tok_feats, tok_mask, cand_ints, cand_feats, cand_mask):
         prefix = self.header_features(header.float())
+        kind, zone, owner = tok_ints[..., 0], tok_ints[..., 2], tok_ints[..., 3]
         ids = tok_ints[..., TOKEN_VOCAB_COLUMN].clamp(0, self.config.vocab_size - 1)
-        tokens = (self.token_kind(tok_ints[..., 0].clamp(0, 255))
+        features = tok_feats
+        if self.config.obs_coop:
+            p1 = _player_rows(kind, zone, tok_feats, tok_mask) & (tok_feats[..., 15] > 0.5)
+            columns = torch.arange(self.config.tok_feats, device=tok_feats.device)
+            features = tok_feats.masked_fill(p1[..., None] & (columns >= 6) & (columns < 16), 0)
+        tokens = (self.token_kind(kind.clamp(0, 255))
                   + self.token_vocab(ids)
-                  + self.token_zone(tok_ints[..., 2].clamp(0, 255)) + self.token_features(tok_feats))
+                  + self.token_zone(zone.clamp(0, 255)) + self.token_features(features))
         if self.content_table is not None:
             tokens = tokens + F.embedding(ids, self.content_proj(self.content_table))
         if self.config.obs_coop:
-            allies, team = _teammate_features(tok_ints[..., 0], tok_ints[..., 2], tok_feats, tok_mask)
-            tokens = tokens + self.coop_ally_proj(allies)
+            tokens, team, _, is_2p = self._coop_tokens(tokens, kind, zone, owner, tok_feats, tok_mask)
         tokens = torch.cat((prefix[:, None].to(tokens.dtype), tokens), dim=1)
         key_mask = F.pad(tok_mask, (1, 0), value=True)
         mask = key_penalty = None
@@ -380,7 +420,7 @@ class STS2EntityTransformer(nn.Module):
         tokens = self.norm(tokens)
         pooled = (tokens * key_mask[..., None]).sum(1) / key_mask.sum(1, keepdim=True)
         if self.config.obs_coop:
-            pooled = pooled + self.coop_summary_proj(team)
+            pooled = torch.where(is_2p[:, None], pooled + self.coop_summary_proj(team), pooled)
         last_entity = (tok_mask.sum(1, keepdim=True) - 1).clamp_min(0)
         references = cand_ints[..., 1:3].long().clamp_min(0).minimum(last_entity[..., None]) + 1
         entities = tokens.gather(1, references.flatten(1)[..., None].expand(-1, -1, tokens.shape[-1]))
@@ -389,6 +429,8 @@ class STS2EntityTransformer(nn.Module):
         candidates = (self.candidate_type(cand_ints[..., 0].clamp(0, 255))
                       + self.candidate_vocab(cand_ints[..., CANDIDATE_VOCAB_COLUMN].clamp(0, self.config.vocab_size - 1))
                       + self.candidate_features(cand_feats))
+        if self.config.obs_coop:
+            candidates = self._coop_actions(candidates, cand_ints, is_2p)
         joint = torch.cat((candidates, entities.flatten(-2), pooled[:, None].expand_as(candidates)), dim=-1)
         logits = self.action_head(self.action_body(joint)).squeeze(-1).float()
         future = None
@@ -398,6 +440,20 @@ class STS2EntityTransformer(nn.Module):
         logits = self._mask_logits(logits, cand_mask)
         value = self.value_head(self.value_body(pooled)).float()
         return STS2ModelOutput(logits, self._read_value(value), value if self.config.value_bins else None, fh_pred=future)
+
+    def _coop_tokens(self, tokens, kind, zone, owner, raw, tok_mask):
+        slots, is_2p = _token_player_slots(kind, zone, owner, raw, tok_mask)
+        allies, team = _teammate_features(kind, zone, raw, tok_mask)
+        updated = tokens + self.coop_ally_proj(allies) + self.coop_owner_emb(slots)
+        tokens = torch.where((is_2p[:, None] & tok_mask)[..., None], updated, tokens)
+        return tokens, team, slots, is_2p
+
+    def _coop_actions(self, actions, cand_ints, is_2p):
+        slots = cand_ints[..., 4].long().clamp(0, 2)
+        updated = actions + self.coop_act_owner_emb(slots)
+        if is_2p is None:
+            return updated
+        return torch.where((is_2p[:, None] | (slots > 0))[..., None], updated, actions)
 
     def _init_reference(self):
         config = self.config
@@ -503,6 +559,9 @@ class STS2EntityTransformer(nn.Module):
                     | (power & columns(3)))
         v11 = split((power & columns(2)) | ((kind[..., None] == MOVE) & columns(14, 18))
                     | (creature & (raw[..., 5:6] > 0) & columns(18, 20)) | combat_stat)
+        if cfg.obs_coop:
+            p1_player = creature & (raw[..., 5:6] > 0.5) & (raw[..., 15:16] > 0.5)
+            split(p1_player & columns(6, 16))
         kind_embedding = self.kind_emb(kind.clamp(0, cfg.n_kinds - 1))
         if cfg.macro_attend:
             kind_embedding = torch.where(kind[..., None] >= cfg.n_kinds,
@@ -556,7 +615,7 @@ class STS2EntityTransformer(nn.Module):
         additions = (power * ((kind == POWER) | (kind == COMBAT_STAT))[..., None] + move * (kind == MOVE)[..., None])
         return x.scatter_add(1, owner[..., None].expand_as(x), additions * has_owner[..., None])
 
-    def _candidate_features(self, cand_ints: Tensor, cand_feats: Tensor) -> Tensor:
+    def _candidate_features(self, cand_ints: Tensor, cand_feats: Tensor, is_2p: Tensor | None = None) -> Tensor:
         cfg = self.config
         action = cand_ints[..., 0]
         ids = cand_ints[..., CANDIDATE_VOCAB_COLUMN].clamp(0, cfg.vocab_size - 1)
@@ -571,6 +630,8 @@ class STS2EntityTransformer(nn.Module):
             act = act + self.cand_feat_v16(tail * buy)
         if cfg.obs_v19:
             act = act + self.cand_v19(features[..., 8:12])
+        if cfg.obs_coop:
+            act = self._coop_actions(act, cand_ints, is_2p)
         return act
 
     def _private_features(self, x, ids, kind, draw, tok_mask, raw, tok_priv):
@@ -599,15 +660,22 @@ class STS2EntityTransformer(nn.Module):
             private = private + self.fut_out(_masked_mean(future, tok_mask & (kind == FUTURE_CONTENT)))
         return private
 
+    def _encode_sequence(self, sequence: Tensor, key_mask: Tensor):
+        padded_mask = _pad_attention_mask(key_mask)
+        for layer in self.entity_body:
+            sequence = layer(sequence, padded_mask)
+        sequence = self.norm(sequence)
+        return sequence, padded_mask, _masked_mean(sequence, key_mask)
+
     def _encode_reference(self, header, tok_ints, tok_feats, tok_mask, cand_ints, cand_mask, mode):
         cfg = self.config
         kind, ids, zone, owner, aux = tok_ints.long().unbind(-1)
         ids, aux = ids.clamp(0, cfg.vocab_size - 1), aux.clamp(0, cfg.vocab_size - 1)
         in_combat = header[:, 11] != 0
         x = self._reference_tokens(kind, ids, zone, aux, tok_feats)
+        is_2p = None
         if cfg.obs_coop:
-            allies, team = _teammate_features(kind, zone, tok_feats, tok_mask)
-            x = x + self.coop_ally_proj(allies)
+            x, team, tok_slot, is_2p = self._coop_tokens(x, kind, zone, owner, tok_feats, tok_mask)
         global_mask = tok_mask & (kind == GLOBAL)
         encounter = self.enc_next(ids) * _squash(tok_feats[..., 5:6])
         encounter = encounter + self.enc_bag(ids) * _squash(tok_feats[..., 4:5])
@@ -618,15 +686,19 @@ class STS2EntityTransformer(nn.Module):
         x = self._bind_entities(x, kind, owner, tok_mask, tok_feats)
 
         card = kind == CARD
-        pool_mask = torch.stack((card & (zone == DRAW), card & (zone == DISCARD), card & (zone == EXHAUST),
-                                 card & (zone == DECK), (kind == RELIC) & (zone == ALLY)), dim=1) & tok_mask[:, None]
-        counts = pool_mask.sum(-1, keepdim=True)
+        base_pool_mask = torch.stack((card & (zone == DRAW), card & (zone == DISCARD), card & (zone == EXHAUST),
+                                      card & (zone == DECK), (kind == RELIC) & (zone == ALLY)), dim=1)
+        base_pool_mask = base_pool_mask & tok_mask[:, None]
+        p0_pool_mask = base_pool_mask
+        if cfg.obs_coop:
+            p0_pool_mask = base_pool_mask & (tok_slot != 2)[:, None, :]
+        counts = p0_pool_mask.sum(-1, keepdim=True)
         pool_records = x + self.bind_pool_out(F.gelu(self.bind_pool_in(x)))
-        pools = (pool_mask.to(x.dtype) @ pool_records) / counts.clamp_min(1)
+        pools = (p0_pool_mask.to(x.dtype) @ pool_records) / counts.clamp_min(1)
         pools = pools + self.pool_emb + counts.float().log1p().to(x.dtype) * self.pool_n
 
         public = tok_mask & (kind != FUTURE_CONTENT) & (kind != ORACLE)
-        core = public & ~pool_mask.any(1) & (kind != POWER) & (kind != COMBAT_STAT)
+        core = public & ~base_pool_mask.any(1) & (kind != POWER) & (kind != COMBAT_STAT)
         core = core & (kind != MOVE) & (kind != ENCOUNTER_POOL)
         references = cand_ints[..., 1:3].long().flatten(1)
         ref_index = references.clamp(0, x.shape[1] - 1)
@@ -635,7 +707,8 @@ class STS2EntityTransformer(nn.Module):
         if cfg.macro_attend:
             used = x.new_zeros(x.shape[:2]).scatter_add(
                 1, ref_index, (has_ref & cand_mask.repeat_interleave(2, dim=1)).to(x.dtype))
-            extra = pool_mask[:, 3:].any(1) | (kind == ENCOUNTER_POOL) | ((kind == POWER) & (tok_feats[..., 17] > 0))
+            extra = (base_pool_mask[:, 3:].any(1) | (kind == ENCOUNTER_POOL)
+                     | ((kind == POWER) & (tok_feats[..., 17] > 0)))
             key_mask = public & (core | (~in_combat[:, None] & extra) | (used > 0))
             boss_ids = header[:, 16:18].long().clamp(0, cfg.vocab_size - 1)
             boss_kind = torch.full_like(boss_ids, BOSS_REF)
@@ -652,17 +725,38 @@ class STS2EntityTransformer(nn.Module):
         token_core = key_mask[:, :x.shape[1]]
         key_mask = torch.cat((key_mask, ~global_mask.any(1, keepdim=True),
                               torch.ones_like(counts.squeeze(-1), dtype=torch.bool)), dim=1)
-        padded_mask = _pad_attention_mask(key_mask)
-        for layer in self.entity_body:
-            sequence = layer(sequence, padded_mask)
-        sequence = self.norm(sequence)
+        legacy_context = legacy_mask = None
+        if not cfg.obs_coop:
+            context, padded_mask, pooled = self._encode_sequence(sequence, key_mask)
+        else:
+            p1_pool_mask = base_pool_mask & (tok_slot == 2)[:, None, :]
+            p1_counts = p1_pool_mask.sum(-1, keepdim=True)
+            p1_pools = (p1_pool_mask.to(x.dtype) @ pool_records) / p1_counts.clamp_min(1)
+            p1_pools = p1_pools + self.coop_p1_pool_emb + p1_counts.float().log1p().to(x.dtype) * self.coop_p1_pool_n
+            p1_valid = is_2p[:, None].expand(-1, N_POOLS)
+            joint_seq = torch.cat((sequence, p1_pools), dim=1)
+            joint_key_mask = torch.cat((key_mask, p1_valid), dim=1)
+            if torch.compiler.is_compiling() or bool(is_2p.all()):
+                # Pure 2P batch (or torch.compile): single pass only (1.0x FLOPs & VRAM, zero graph breaks).
+                context, padded_mask, pooled = self._encode_sequence(joint_seq, joint_key_mask)
+            elif not bool(is_2p.any()):
+                # Pure 1P batch: single legacy pass (1.0x FLOPs, bit-exact single-player parity).
+                context, padded_mask, pooled = self._encode_sequence(sequence, key_mask)
+            else:
+                # Rare mixed 1P+2P eager batch: evaluate both lengths for bit-exact single-player rows.
+                legacy_context, legacy_mask, legacy_pooled = self._encode_sequence(sequence, key_mask)
+                joint_context, joint_mask, joint_pooled = self._encode_sequence(joint_seq, joint_key_mask)
+                context = torch.where(is_2p[:, None, None], joint_context, F.pad(legacy_context, (0, 0, 0, N_POOLS)))
+                padded_mask = joint_mask
+                pooled = torch.where(is_2p[:, None], joint_pooled, legacy_pooled)
         decision = header[:, 1].long().clamp(0, cfg.n_decisions - 1)
         mode = torch.zeros_like(decision) if mode is None else mode.long().clamp(0, cfg.n_modes - 1)
-        pooled = _masked_mean(sequence, key_mask) + self.decision_emb(decision) + self.mode_emb(mode)
+        pooled = pooled + self.decision_emb(decision) + self.mode_emb(mode)
         if cfg.obs_coop:
-            pooled = pooled + self.coop_summary_proj(team)
-        return _EncodedObservation(x, sequence, token_core, padded_mask, pooled, ref_index, has_ref, ids, kind,
-                                   pool_mask[:, 0])
+            pooled = torch.where(is_2p[:, None], pooled + self.coop_summary_proj(team), pooled)
+        # Keep the pretrained private draw summary on P0. P1's draw has its own pool token.
+        return _EncodedObservation(x, context, token_core, padded_mask, pooled, ref_index, has_ref, ids, kind,
+                                   p0_pool_mask[:, 0], legacy_context, legacy_mask, is_2p)
 
     def deck_score(self, header, tok_ints, tok_feats, tok_mask, cand_ints, cand_mask, *, mode: Tensor | None = None):
         """Score a caller-provided deck view with the reference encoder."""
@@ -678,7 +772,7 @@ class STS2EntityTransformer(nn.Module):
         refs = table.gather(1, encoded.references[..., None].expand(-1, -1, x.shape[-1]))
         refs = torch.where(encoded.valid_references[..., None], refs, self.none_ref)
         refs = refs.reshape(x.shape[0], cand_ints.shape[1], -1)
-        act = self._candidate_features(cand_ints, cand_feats)
+        act = self._candidate_features(cand_ints, cand_feats, encoded.is_2p)
         shared = encoded.pooled[:, None].expand_as(act)
         joint = torch.cat((refs, act, shared), dim=-1)
         logits = self.cand_mlp(joint).squeeze(-1)
@@ -688,6 +782,9 @@ class STS2EntityTransformer(nn.Module):
             logits = logits + torch.where(in_combat[:, None], residual, 0.0)
         if cfg.dual_value_heads or cfg.macro_attend:
             macro_act = self.macro_attention(act, encoded.context, encoded.mask) if cfg.macro_attend else act
+            if cfg.macro_attend and encoded.legacy_context is not None:
+                legacy_act = self.macro_attention(act, encoded.legacy_context, encoded.legacy_mask)
+                macro_act = torch.where(encoded.is_2p[:, None, None], macro_act, legacy_act)
             macro_logits = self.cand_mlp_macro(torch.cat((refs, macro_act, shared), dim=-1)).squeeze(-1)
             logits = torch.where(in_combat[:, None], logits, macro_logits)
         logits = self._mask_logits(logits.float(), cand_mask)

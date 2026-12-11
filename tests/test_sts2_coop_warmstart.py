@@ -18,16 +18,18 @@ import torch
 
 from opensts.env.backends.sts2_csharp import STS2BinaryConfig, STS2BinaryHost, STS2Runtime, TURBO_FLAGS
 from opensts.env.backends.sts2_protocol import STS2Frame, parse_sts2_frame
-from opensts.env.shm_ring import OBS_FIELDS, rollout_fields
+from opensts.env.shm_ring import OBS_FIELDS, observation_fields, pack_observation, rollout_fields
 from opensts.models.ema import ExponentialMovingAverage
-from opensts.models.sts2_entity_transformer import (ALLY, CREATURE, STS2EntityTransformer, STS2ModelConfig,
+from opensts.models.sts2_entity_transformer import (ALLY, CARD, COMBAT_STAT, CREATURE, DECK, DISCARD, DRAW, EXHAUST,
+                                                    GLOBAL, HAND, ORB, POWER, RELIC, STS2EntityTransformer,
+                                                    STS2ModelConfig, _teammate_features, _token_player_slots,
                                                     load_content_table_file, load_pretrained_weights)
 from opensts.trainers import fast_ddp_trainer as trainer
 from opensts.trainers import sts2_remote
 from opensts.trainers.sts2_cli import _train_args, add_sts2_commands
 from opensts.trainers.sts2_rollout import (BUY, CLAIM_REWARD, DISCARD_POTION, MAP, POTION, REWARDS, SHOP,
                                           ActorSettings, CPUInference, EpisodeState, FutureObservation, RolloutActor,
-                                          _label_fight, hp_potential, run_reward)
+                                          _deck_view, _label_fight, hp_potential, run_reward)
 
 
 CPU = torch.device("cpu")
@@ -182,6 +184,52 @@ def test_coop_same_player_can_replace_a_potion_when_hp_changes_on_pickup():
     assert rows["reward"][0] == 0.0
     assert rows["reward"][1] > 0.0
     assert actor.episodes[0].pending_discards == []
+
+
+def _joint_potion_frame(*, potions, actor_slot=1, floor=7, **options):
+    obs = _player_frame(potions=tuple(potion for inventory in potions for potion in inventory), **options)
+    held = obs.tok_ints[:, 0] == POTION
+    obs.tok_ints[held, 3] = [slot for slot, inventory in enumerate(potions) for _ in inventory]
+    obs.cand_ints[:, 4] = actor_slot
+    obs.header[7] = floor
+    return obs
+
+
+@pytest.mark.parametrize("decision,acquire", [(REWARDS, CLAIM_REWARD), (SHOP, BUY)])
+@pytest.mark.parametrize("slot", [1, 2])
+def test_joint_potion_pickup_covers_same_players_discard_even_when_screen_closes(decision, acquire, slot):
+    p0, p1 = ((8,), (9,)) if slot == 1 else ((9,), (8,))
+    actor, rows = _rollout_actor(_joint_potion_frame(decision=decision, action=DISCARD_POTION,
+                                                     actor_slot=slot, potions=(p0, p1)))
+    empty = ((), p1) if slot == 1 else (p0, ())
+    actor._record_transition(0, 0, _joint_potion_frame(decision=decision, action=acquire, action_content=9,
+                                                     actor_slot=slot, potions=empty), 1)
+    assert actor.episodes[0].held == 1
+    assert actor.episodes[0].pending_discards == [(actor.collection, 0, slot)]
+    actor._record_transition(0, 1, _joint_potion_frame(decision=MAP, vitals=((65, 80), (25, 80)),
+                                                     potions=((9,), (9,))), 1)
+    assert rows["reward"][0] == 0.0
+    assert actor.episodes[0].held == 2
+    assert actor.episodes[0].pending_discards == []
+
+
+@pytest.mark.parametrize("case", ["actor_switch", "wrong_owner", "wrong_content", "wrong_action", "two_gained",
+                                   "floor_change", "exit_rewards"])
+def test_joint_potion_discard_is_charged_without_one_confirmed_same_player_pickup(case):
+    actor, rows = _rollout_actor(_joint_potion_frame(decision=REWARDS, action=DISCARD_POTION, potions=((8,), (9,))))
+    acquire = _joint_potion_frame(decision=REWARDS, action=1 if case == "wrong_action" else CLAIM_REWARD,
+                                  action_content=10, actor_slot=2 if case == "actor_switch" else 1,
+                                  potions=((), (9,)))
+    actor._record_transition(0, 0, acquire, 1)
+    assert rows["reward"][0] == 0.0
+    inventory = {"actor_switch": ((), (9, 10)), "wrong_owner": ((), (9, 10)), "wrong_content": ((11,), (9,)),
+                 "two_gained": ((10, 11), (9,)), "exit_rewards": ((), (9,))}.get(case, ((10,), (9,)))
+    # A switch must settle while still on the same screen. Another exit uses a non-map decision.
+    decision = REWARDS if case in ("actor_switch", "floor_change") else 6 if case == "exit_rewards" else MAP
+    after = _joint_potion_frame(decision=decision, floor=8 if case == "floor_change" else 7, potions=inventory)
+    actor._record_transition(0, 1, after, 1)
+    assert rows["reward"][0] == np.float32(-actor.settings.potion_discard_penalty)
+    assert not actor.episodes[0].pending_discards
 
 
 @pytest.mark.parametrize("hp,maximum,done,victory", [(61, 86, False, False), (0, 0, True, True),
@@ -341,57 +389,274 @@ def test_native_warm_start_keeps_matching_weights(tmp_path, key):
     assert torch.count_nonzero(target.macro_attention.out.weight) > 0
 
 
-def _observation(config):
-    generator = torch.Generator().manual_seed(19)
-    header = torch.zeros(2, 34, dtype=torch.int32)
-    header[:, 11] = torch.tensor([0, 1])
-    tokens = torch.zeros(2, config.max_tokens, 5, dtype=torch.int32)
-    tokens[:, :4, 0] = torch.tensor([1, CREATURE, CREATURE, CREATURE])
-    tokens[:, 1:4, 2] = torch.tensor([ALLY, 2, ALLY])
-    tokens[:, 1:4, 1] = torch.tensor([2, 3, 4])
-    features = torch.zeros(2, config.max_tokens, 20)
-    features[:, 1, :4] = torch.tensor([15.0, 30.0, 3.0, 1.0])
-    features[:, 2:4, :4] = 9
-    features[:, 1:4, 15] = 1
-    valid = torch.arange(config.max_tokens).expand(2, -1) < 3
-    candidates = torch.zeros(2, config.max_actions, 5, dtype=torch.int32)
-    candidates[..., 0] = torch.arange(config.max_actions)
-    candidates[..., 1:3] = torch.tensor([1, 0])
-    candidate_features = torch.rand(2, config.max_actions, 12, generator=generator)
-    legal = torch.ones(2, config.max_actions, dtype=torch.bool)
-    return header, tokens, features, valid, candidates, candidate_features, legal
+JOINT_DIMS = DIMS | {"max_tokens": 32, "vocab_size": 32}
+OFFER_ZONE = 9
+POOL_ENTITIES = ((CARD, DRAW), (CARD, DISCARD), (CARD, EXHAUST), (CARD, DECK), (RELIC, ALLY))
+
+
+def _inventory_frame(players, combat):
+    tokens = [(GLOBAL, 0, 0, -1, 0), (CREATURE, 3, 2, -1, 0)]
+    creatures = range(len(tokens), len(tokens) + players)
+    tokens.extend((CREATURE, 2, ALLY, -1, 0) for _ in creatures)
+    summon = len(tokens)
+    tokens.append((CREATURE, 4, ALLY, -1, 0))
+    inventory = (*POOL_ENTITIES, (CARD, HAND), (POTION, ALLY), (ORB, ALLY), (COMBAT_STAT, ALLY),
+                 (POWER, ALLY), (CARD, OFFER_ZONE))
+    offers = []
+    for creature in creatures:
+        for ident, (kind, zone) in enumerate(inventory, start=5):
+            if zone == OFFER_ZONE:
+                offers.append(len(tokens))
+            tokens.append((kind, ident, zone, creature if players == 2 else -1, 0))
+    tokens.append((POWER, 16, 2, 1, 0))
+    feats = np.zeros((len(tokens), 20), dtype=np.float32)
+    feats[1, 6:16] = np.arange(1, 11)  # Enemy intent fields must keep using the original projection.
+    feats[summon, 15] = 1  # A non-player ally with a marker must not turn a 1P row into 2P.
+    feats[creatures, :6] = [30, 60, 6, 1, 0, 1]
+    if players == 2:
+        feats[creatures[1], 6:16] = [3, 4, 1, 150, 12, 2, 1, 0, 0, 1]
+    candidates = [(1 if combat else 7, -1 if combat else offer, -1, 0 if combat else tokens[offer][1],
+                   slot if players == 2 else 0) for slot, offer in enumerate(offers, start=1)]
+    header = np.zeros(34, dtype=np.int32)
+    header[:14] = [23, 1 if combat else 3, len(tokens), len(candidates), 0, 0, 1, 7, 30, 60, 100, combat, 0, 0]
+    return STS2Frame(header, np.array(tokens, dtype=np.int32), feats, np.zeros((len(tokens), 2), dtype=np.float32),
+                     np.array(candidates, dtype=np.int32), np.zeros((len(candidates), 12), dtype=np.float32))
+
+
+def _pack_inputs(config, *frames):
+    arrays = {name: np.zeros((len(frames), *shape), dtype=dtype) for name, (dtype, shape) in
+              observation_fields(config.max_tokens, config.max_actions).items()}
+    for row, obs in enumerate(frames):
+        pack_observation(obs, arrays, row, config)
+    return tuple(torch.from_numpy(arrays[key]) for key in OBS_FIELDS)
+
+
+def _assert_same_bits(actual, expected):
+    assert actual.shape == expected.shape and actual.dtype == expected.dtype
+    assert torch.equal(actual.flatten().contiguous().view(torch.uint8), expected.flatten().contiguous().view(torch.uint8))
 
 
 @pytest.mark.parametrize("reference", [False, True])
 def test_coop_adapter_is_exact_at_warm_start_and_learns(tmp_path, reference):
     torch.manual_seed(122)
-    config = (STS2ModelConfig.reproduction if reference else STS2ModelConfig)(**DIMS)
+    config = (STS2ModelConfig.reproduction if reference else STS2ModelConfig)(**JOINT_DIMS, value_bins=5,
+                                                                             future_head=True)
     source = STS2EntityTransformer(config)
     checkpoint = tmp_path / "single_player.pt"
     torch.save({"ema": {"shadow": source.state_dict()}}, checkpoint)
     coop = STS2EntityTransformer(replace(config, obs_coop=True))
-    assert load_pretrained_weights(coop, checkpoint)["missing"] == [
-        "coop_ally_proj.weight", "coop_summary_proj.weight"]
-    inputs = _observation(config)
+    expected_missing = {"coop_ally_proj.weight", "coop_summary_proj.weight", "coop_owner_emb.weight",
+                        "coop_act_owner_emb.weight"}
+    if reference:
+        expected_missing.update(("coop_p1_pool_emb", "coop_p1_pool_n"))
+    summary = load_pretrained_weights(coop, checkpoint)
+    assert set(summary["missing"]) == expected_missing and not summary["extra"]
+    for name, weight in source.state_dict().items():
+        _assert_same_bits(coop.state_dict()[name], weight)
+    for name in expected_missing:
+        assert torch.count_nonzero(coop.state_dict()[name]) == 0
+
+    single = (_inventory_frame(1, True), _inventory_frame(1, False))
+    joint = (_inventory_frame(2, True), _inventory_frame(2, False))
+    single_inputs = _pack_inputs(config, *single)
+    with torch.no_grad():
+        for actual, expected in zip(coop(*single_inputs), source(*single_inputs), strict=True):
+            if expected is not None:
+                _assert_same_bits(actual, expected)
+
+    inputs = _pack_inputs(config, *single, *joint)
+    output = coop(*inputs)
     with torch.no_grad():
         baseline = source(*inputs)
-    output = coop(*inputs)
-    for actual, expected in zip(output, baseline, strict=True):
-        if expected is not None:
-            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        for actual, expected in zip(output, baseline, strict=True):
+            if expected is not None:
+                _assert_same_bits(actual[:2], expected[:2])
+        if reference:
+            encoded = _reference_encode(coop, inputs)
+            assert not encoded.mask[:2, encoded.context.size(1) - 5:encoded.context.size(1)].any()
+            assert encoded.mask[2:, encoded.context.size(1) - 5:encoded.context.size(1)].all()
+            compiled = torch.compile(coop, backend="eager", fullgraph=True, dynamic=False)
+            joint_inputs = _pack_inputs(config, *joint)
+            joint_eager = coop(*joint_inputs)
+            for actual, expected in zip(compiled(*joint_inputs), joint_eager, strict=True):
+                _assert_same_bits(actual, expected)
+            for actual, expected in zip(compiled(*inputs), output, strict=True):
+                torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-6)
     output.logits.square().sum().add(output.value.square().sum()).backward()
     for projection in (coop.coop_ally_proj, coop.coop_summary_proj):
-        assert torch.count_nonzero(projection.weight) == 0
         assert torch.count_nonzero(projection.weight.grad) > 0
 
-    # A masked ally and an enemy both have the marker, but neither may contribute.
-    inputs[2][:, 1, 15] = 0
     with torch.no_grad():
-        for projection in (coop.coop_ally_proj, coop.coop_summary_proj):
-            projection.weight.fill_(0.5)
-        baseline, output = source(*inputs), coop(*inputs)
-        torch.testing.assert_close(output.logits, baseline.logits, rtol=0, atol=0)
-        torch.testing.assert_close(output.value, baseline.value, rtol=0, atol=0)
+        for name, parameter in coop.named_parameters():
+            if name in expected_missing:
+                parameter.fill_(0.5)
+        output = coop(*inputs)
+        for actual, expected in zip(output, baseline, strict=True):
+            if expected is not None:
+                _assert_same_bits(actual[:2], expected[:2])
+
+
+def test_old_coop_checkpoint_skips_four_column_weights(tmp_path):
+    config = STS2ModelConfig.reproduction(**DIMS, obs_coop=True)
+    model = STS2EntityTransformer(config)
+    weights = {name: weight.clone() for name, weight in model.state_dict().items() if not name.startswith("coop_")}
+    for name in ("coop_ally_proj.weight", "coop_summary_proj.weight"):
+        weights[name] = torch.ones(config.d_model, 4)
+    checkpoint = tmp_path / "old_coop.pt"
+    torch.save({"model": weights}, checkpoint)
+    summary = load_pretrained_weights(model, checkpoint)
+    assert set(summary["missing"]) == {name for name in model.state_dict() if name.startswith("coop_")}
+    assert summary["mapped"] == len(weights) - 2 and summary["extra"] == []
+    for name in summary["missing"]:
+        assert torch.count_nonzero(model.state_dict()[name]) == 0
+
+
+def _reference_encode(model, inputs):
+    header, ints, feats, valid, actions, _, legal = inputs
+    return model._encode_reference(header, ints, feats, valid, actions, legal, None)
+
+
+def test_joint_player_slots_follow_creature_rows_and_survive_deck_view():
+    config = STS2ModelConfig.reproduction(**JOINT_DIMS, obs_coop=True)
+    single, joint = _inventory_frame(1, False), _inventory_frame(2, False)
+    view = _deck_view(joint)
+    assert view.tok_ints[view.tok_ints[:, 0] == CARD, 3].tolist() == [1, 2]
+    assert view.tok_ints[view.tok_ints[:, 0] == RELIC, 3].tolist() == [1, 2]
+    assert view.tok_ints[view.tok_ints[:, 0] == POTION, 3].tolist() == [1, 2]
+    assert (_deck_view(single).tok_ints[:, 3] == -1).all()
+    _, ints, feats, valid, *_ = _pack_inputs(config, single, joint, view)
+    # Even padding that names a valid player creature must remain unassigned.
+    ints[1, -1, 3] = 3
+    kind, _, zone, owner, _ = ints.unbind(-1)
+    slots, is_2p = _token_player_slots(kind, zone, owner, feats, valid)
+    assert is_2p.tolist() == [False, True, True]
+    assert torch.count_nonzero(slots[0]) == 0
+    assert slots[1, :5].tolist() == [0, 0, 1, 2, 0]
+    assert slots[1, 5:16].tolist() == [1] * 11
+    assert slots[1, 16:27].tolist() == [2] * 11
+    assert torch.count_nonzero(slots[1, 27:]) == 0
+    assert slots[2, :len(view.tok_ints)].tolist() == [0, 1, 2, 0, 1, 1, 1, 2, 2, 2]
+
+
+def test_joint_extended_state_bypasses_warm_started_feature_projection():
+    torch.manual_seed(42)
+    config = STS2ModelConfig.reproduction(**JOINT_DIMS, obs_coop=True)
+    model = STS2EntityTransformer(config)
+    _, ints, feats, valid, *_ = _pack_inputs(config, _inventory_frame(1, True), _inventory_frame(2, True))
+    kind, ids, zone, _, aux = ints.long().unbind(-1)
+    allies, team = _teammate_features(kind, zone, feats, valid)
+    expected = torch.tensor([0.5, 0.1, 1.0, 0.6, 0.8, 1.0, 0.5, 1.0])
+    torch.testing.assert_close(allies[1, 3], expected)
+    torch.testing.assert_close(team[1], expected)
+    assert torch.count_nonzero(allies[0]) == torch.count_nonzero(team[0]) == 0
+    assert torch.count_nonzero(allies[1, torch.arange(config.max_tokens) != 3]) == 0
+    invalid = feats.clone()
+    invalid[1, 3, [1, 2, 6, 9]] = torch.tensor([0.0, torch.inf, torch.nan, -torch.inf])
+    invalid_allies, invalid_team = _teammate_features(kind, zone, invalid, valid)
+    assert torch.isfinite(invalid_allies).all() and torch.isfinite(invalid_team).all()
+    assert invalid_team[1, 0] == 1.0
+
+    projected = []
+    with torch.no_grad():
+        hook = model.feat.register_forward_pre_hook(lambda _, args: projected.append(args[0].clone()))
+        before = model._reference_tokens(kind, ids, zone, aux, feats)
+        changed = feats.clone()
+        changed[1, 3, 6:15] = torch.arange(9) + 40
+        after = model._reference_tokens(kind, ids, zone, aux, changed)
+        hook.remove()
+    assert len(projected) == 2
+    assert torch.count_nonzero(projected[0][1, 3, 6:16]) == 0
+    assert torch.count_nonzero(projected[0][:, 1, 6:16]) == 20
+    _assert_same_bits(projected[0], projected[1])
+    _assert_same_bits(before, after)
+
+
+def test_joint_pool_inputs_are_independent_and_ownership_affects_output():
+    torch.manual_seed(91)
+    config = STS2ModelConfig.reproduction(**JOINT_DIMS, obs_coop=True)
+    model = STS2EntityTransformer(config)
+    obs = _inventory_frame(2, True)
+    p0_piles = np.arange(5, 10)
+    p1_piles = np.arange(16, 21)
+    inputs = _pack_inputs(config, obs)
+    pool_inputs = []
+    hook = model.entity_body[0].register_forward_pre_hook(lambda _, args: pool_inputs.append(args[0][:, -10:]))
+    with torch.no_grad():
+        encoded = _reference_encode(model, inputs)
+        # Each pool contains one record and initially carries it directly into attention.
+        torch.testing.assert_close(pool_inputs[-1][0, :5], encoded.records[0, p0_piles])
+        torch.testing.assert_close(pool_inputs[-1][0, 5:], encoded.records[0, p1_piles])
+        assert encoded.mask[0, encoded.context.size(1) - 10:encoded.context.size(1)].all()
+        assert torch.equal(encoded.draw_mask.nonzero(), torch.tensor([[0, 5]]))
+        for pile, row in enumerate(p1_piles):
+            mutated = replace(obs, tok_ints=obs.tok_ints.copy())
+            mutated.tok_ints[row, 1] = 20 + pile
+            _reference_encode(model, _pack_inputs(config, mutated))
+            affects = (pool_inputs[-1] != pool_inputs[0]).any(-1).nonzero()
+            assert affects.tolist() == [[0, 5 + pile]]
+            _assert_same_bits(pool_inputs[-1][:, :5], pool_inputs[0][:, :5])
+        hook.remove()
+
+        model.coop_owner_emb.weight[1:].normal_()
+        model.coop_p1_pool_emb.normal_()
+        moved = replace(obs, tok_ints=obs.tok_ints.copy())
+        moved.tok_ints[p0_piles[1], 3] = 3  # Move a card from P0's discard pile into P1's discard pile.
+        original = model(*inputs)
+        updated = model(*_pack_inputs(config, moved))
+        assert not torch.equal(original.logits[:, :2], updated.logits[:, :2])
+        assert not torch.equal(original.value, updated.value)
+
+
+@pytest.mark.parametrize("reference", [False, True])
+def test_joint_combat_candidates_use_distinct_actor_weights_and_gradients(reference):
+    torch.manual_seed(33)
+    config = (STS2ModelConfig.reproduction if reference else STS2ModelConfig)(**JOINT_DIMS, obs_coop=True)
+    model = STS2EntityTransformer(config)
+    obs = _inventory_frame(2, True)
+    obs.cand_ints = np.concatenate((obs.cand_ints, obs.cand_ints[:1].copy()))
+    obs.cand_ints[2, 4] = 0
+    obs.cand_feats = np.zeros((3, 12), dtype=np.float32)
+    obs.header[3] = 3
+    inputs = _pack_inputs(config, obs)
+    actions = inputs[4]
+    assert torch.equal(actions[0, 0, :4], actions[0, 1, :4])
+    assert actions[0, :2, 4].tolist() == [1, 2]
+    initial = model(*inputs).logits
+    assert torch.equal(initial[0, :3], initial[0, 0].expand(3))
+    with torch.no_grad():
+        model.coop_act_owner_emb.weight.normal_()
+    logits = model(*inputs).logits
+    assert logits[0, :3].unique().numel() == 3
+    for index, slot in enumerate((1, 2, 0)):
+        gradient, = torch.autograd.grad(logits[0, index], model.coop_act_owner_emb.weight, retain_graph=index < 2)
+        assert torch.count_nonzero(gradient[slot]) > 0
+        assert torch.count_nonzero(gradient[torch.arange(3) != slot]) == 0
+
+
+def test_joint_drafting_attention_reads_both_inventories_and_owned_offers():
+    torch.manual_seed(64)
+    config = STS2ModelConfig.reproduction(**JOINT_DIMS, obs_coop=True)
+    model = STS2EntityTransformer(config)
+    inputs = _pack_inputs(config, _inventory_frame(2, False), _inventory_frame(2, True))
+    with torch.no_grad():
+        model.coop_owner_emb.weight[1:].normal_()
+        encoded = _reference_encode(model, inputs)
+        watched = torch.tensor([[8, 9, 15], [19, 20, 26]])  # Deck, relic and offer for each player.
+        assert encoded.core[0, watched].all()
+        assert not encoded.core[1, watched[:, :2]].any()
+        assert encoded.core[1, [10, 21]].all()  # Both hands stay in combat attention.
+        assert inputs[4][0, :2, 1].tolist() == [15, 26]
+        assert inputs[4][0, :2, 4].tolist() == [1, 2]
+        assert encoded.valid_references[0, :4].tolist() == [True, False, True, False]
+        for left, right in watched.T:
+            torch.testing.assert_close(encoded.records[0, left] - encoded.records[0, right],
+                                       model.coop_owner_emb.weight[1] - model.coop_owner_emb.weight[2])
+        masks = []
+        hook = model.macro_attention.register_forward_pre_hook(lambda _, args: masks.append(args[2]))
+        output = model(*inputs)
+        hook.remove()
+        assert masks and masks[0][0, watched].all()
+        assert torch.isfinite(output.logits[0, :2]).all() and output.logits[0, 0] != output.logits[0, 1]
 
 
 def _config(tmp_path, players=2, **overrides):

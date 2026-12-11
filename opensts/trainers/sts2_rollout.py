@@ -181,15 +181,24 @@ def _potions_held(frame):
     return int(_held_potion_mask(frame).sum())
 
 
-def _picked_potion(before, after, action):
+def _picked_potion(before, after, action, actor_slot=0):
     if (before.decision_kind, action[0]) not in ((REWARDS, CLAIM_REWARD), (SHOP, BUY)):
         return False
     ref, content = action[1], action[3]
     ids = {content}
     if 0 <= ref < len(before.tok_ints):
         ids.add(before.tok_ints[ref, 1])
-    before_ids = before.tok_ints[_held_potion_mask(before), 1]
-    after_ids = after.tok_ints[_held_potion_mask(after), 1]
+
+    def held_ids(frame):
+        held = _held_potion_mask(frame)
+        if actor_slot:
+            players = _player_creature_rows(frame)
+            owners = players[(frame.tok_feats[players, 15] > 0.5) == (actor_slot == 2)]
+            held &= np.isin(frame.tok_ints[:, 3], owners)
+        return frame.tok_ints[held, 1]
+
+    before_ids = held_ids(before)
+    after_ids = held_ids(after)
     return any((after_ids == ident).sum() > (before_ids == ident).sum() for ident in ids if ident > 0)
 
 
@@ -229,10 +238,13 @@ def _potion_discard_window_ended(before, after, action, gained):
     players = _player_creature_rows(before)
     if len(players) < 2:
         return False
-    previous = _player_signatures(before, players)
-    current = _player_signatures(after, _player_creature_rows(after))
-    if before.floor != after.floor or before.act != after.act or len(current) != len(previous):
+    next_players = _player_creature_rows(after)
+    if before.floor != after.floor or before.act != after.act or len(next_players) != len(players):
         return True
+    if len(action) > 4 and action[4] > 0:
+        return after.decision_kind not in (REWARDS, SHOP)
+    previous = _player_signatures(before, players)
+    current = _player_signatures(after, next_players)
     # Distinct creature IDs identify the current player even if their HP changes.
     if sum(ident == previous[0][0] for ident, _, _ in previous) == 1:
         return current[0][0] != previous[0][0]
@@ -253,7 +265,13 @@ def _deck_view(frame):
     keep = ((kind == 1) | ((kind == CREATURE) & (zone == ALLY)) | ((kind == 4) & (zone == 7))
             | (((kind == 5) | (kind == POTION)) & (zone == ALLY)))
     ints, feats = frame.tok_ints[keep].copy(), frame.tok_feats[keep].copy()
+    owners = ints[:, 3].copy()
     ints[:, 3] = -1
+    players = _player_creature_rows(frame)
+    if len(players) >= 2:
+        remapped = keep.cumsum() - 1
+        player_owned = np.isin(owners, players)
+        ints[player_owned, 3] = remapped[owners[player_owned]]
     feats[ints[:, 0] == 1, 14:] = 0
     header = frame.header.copy()
     header[1:4] = 13, len(ints), 0
@@ -641,6 +659,17 @@ class RolloutActor:
         if not self.repro and self.settings.failure_fraction:
             self._capture_combat(lane, frame)
 
+    def _settle_potion_discards(self, state, row, reward):
+        for collection, pending, _ in state.pending_discards:
+            if collection == self.collection and pending != row:
+                self.rows["reward"][pending] -= self.settings.potion_discard_penalty
+                state.total_reward -= self.settings.potion_discard_penalty
+            else:
+                # Earlier slots may already belong to the learner.
+                reward -= self.settings.potion_discard_penalty
+        state.pending_discards.clear()
+        return reward
+
     def _record_transition(self, lane, row, after, version):
         rows, before = self.rows, self.frames[lane]
         state, settings = self.episodes[lane], self.settings
@@ -682,24 +711,28 @@ class RolloutActor:
                 reward = combat_reward(settings, state, before, after, win) if end else 0.0
             else:
                 reward = run_reward(settings, state, before, after, terminal, win, combat_win)
+                actor_slot = int(action[4]) if len(action) > 4 else 0
+                if actor_slot and len(_player_creature_rows(before)) < 2:
+                    actor_slot = 0
+                if state.pending_discards and state.pending_discards[0][2] != actor_slot:
+                    reward = self._settle_potion_discards(state, row, reward)
                 if action[0] == DISCARD_POTION:
-                    state.pending_discards.append((self.collection, row))
+                    state.pending_discards.append((self.collection, row, actor_slot))
                 held = _potions_held(after)
                 gained = held - state.held
                 discard_window_ended = bool(state.pending_discards) and _potion_discard_window_ended(
                     before, after, action, gained)
-                if gained > 0 and not discard_window_ended:
-                    del state.pending_discards[:gained]
+                if state.pending_discards:
+                    if actor_slot:
+                        if (gained == 1 and before.floor == after.floor and before.act == after.act
+                                and len(_player_creature_rows(after)) >= 2
+                                and _picked_potion(before, after, action, actor_slot)):
+                            del state.pending_discards[:1]
+                    elif gained > 0 and not discard_window_ended:
+                        del state.pending_discards[:gained]
                 state.held = held
                 if end or after.decision_kind == MAP or discard_window_ended:
-                    for collection, pending in state.pending_discards:
-                        if collection == self.collection and pending != row:
-                            rows["reward"][pending] -= settings.potion_discard_penalty
-                            state.total_reward -= settings.potion_discard_penalty
-                        else:
-                            # Earlier slots may already belong to the learner.
-                            reward -= settings.potion_discard_penalty
-                    state.pending_discards.clear()
+                    reward = self._settle_potion_discards(state, row, reward)
         else:
             reward = transition_reward(before, after, terminal and not (practice_end and combat_win))
         self.lengths[lane] = length
