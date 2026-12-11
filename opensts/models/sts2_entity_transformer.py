@@ -736,9 +736,11 @@ class STS2EntityTransformer(nn.Module):
             p1_valid = is_2p[:, None].expand(-1, N_POOLS)
             joint_seq = torch.cat((sequence, p1_pools), dim=1)
             joint_key_mask = torch.cat((key_mask, p1_valid), dim=1)
-            capturing = sequence.is_cuda and torch.cuda.is_current_stream_capturing()
-            if torch.compiler.is_compiling() or capturing or bool(is_2p.all()):
-                # Pure 2P batch, torch.compile, or CUDA Graph capture: single pass only (1.0x FLOPs, zero host sync).
+            if torch.compiler.is_compiling():
+                # torch.compile: single pass only (1.0x FLOPs, zero graph breaks, never trace stream capture API).
+                context, padded_mask, pooled = self._encode_sequence(joint_seq, joint_key_mask)
+            elif (sequence.is_cuda and torch.cuda.is_current_stream_capturing()) or bool(is_2p.all()):
+                # CUDA Graph capture or pure 2P eager batch: single pass only (1.0x FLOPs, zero host sync).
                 context, padded_mask, pooled = self._encode_sequence(joint_seq, joint_key_mask)
             elif not bool(is_2p.any()):
                 # Pure 1P batch: single legacy pass (1.0x FLOPs, bit-exact single-player parity).
